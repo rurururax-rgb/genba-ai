@@ -104,6 +104,15 @@ export function resetImportIdempotencyForTest() { serverIdempotent = false }
 /** 結果が分からなかったとき、同じ登録 ID で自動で送り直すまでの待ち時間 */
 export const IDEMPOTENT_RETRY_MS = 800
 
+/** 初めて送った候補が登録済みだった（再読み込みの前・別の画面で追加済み）ときに付ける注意。確認すると新しい登録 ID で別の明細として送る */
+export const IMPORT_REGISTERED_WARNING = 'この明細は登録済みです（再読み込みの前や別の画面で追加済み）。二重には登録していません。同じ明細をもう一度追加する場合だけ「確認したので追加する」を押してください'
+
+/** 応答の replayed_request_ids（保存済みだったので入れなかった登録 ID、小文字） */
+export function replayedRequestIds(body: unknown): Set<string> {
+  const v = (body as { replayed_request_ids?: unknown } | null)?.replayed_request_ids
+  return new Set(Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string').map(x => x.toLowerCase()) : [])
+}
+
 /** 409（同じ登録 ID が違う内容で登録済み・削除済み）を受けた候補に付ける注意 */
 export const IMPORT_CONFLICT_WARNING = 'この明細は前回の送信で登録済みです（違う内容、または登録後に削除）。見積を確かめ、別の明細としてもう一度追加する場合だけ「確認したので追加する」を押してください'
 

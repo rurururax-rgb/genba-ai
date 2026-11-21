@@ -259,6 +259,7 @@ async function handle(url: URL, method: string, init: RequestInit | undefined, a
         const e = s.items.find(i => i.import_request_id === rid)
         if (!e) continue
         const cost = typeof r.cost_price === 'number' ? r.cost_price : null
+        if (e.group_id !== groupId) return json({ error: 'この明細は前回の送信で、別の工種（または別の案件）に登録されています。見積を確かめ、この工種にも入れる場合は取り込みパネルで確認してから追加してください', code: 'import_request_conflict', not_saved: true, import_request_id: rid }, 409)
         const same = e.group_id === groupId && e.name === String(r.name ?? '').trim() && e.quantity === Number(r.quantity ?? 1) && e.unit === String(r.unit ?? '式')
           && e.cost_price === cost && (e.vendor_name ?? null) === ((r.vendor_name as string | null) ?? null)
           && (e.internal_memo ?? null) === (String((r.internal_memo ?? r.memo ?? '') as string).trim() || null)
@@ -287,7 +288,7 @@ async function handle(url: URL, method: string, init: RequestInit | undefined, a
     if ((qa.__QA_IMPORT_GATEWAY_FAIL ?? 0) > 0) { qa.__QA_IMPORT_GATEWAY_FAIL!--; return new Response('An error occurred with your deployment', { status: 504 }) }
     // 実 API と同じく、登録した行（DB が確定した値）を返す
     return json(idempotent
-      ? { created: created.length, replayed: rows.length - created.length, idempotent: true, items: result }
+      ? { created: created.length, replayed: rows.length - created.length, replayed_request_ids: result.filter(r => !created.includes(r)).map(r => r.import_request_id), idempotent: true, items: result }
       : { created: rows.length, idempotent: false, items: created })
   }
   if (p === `/api/projects/${FIXTURE_PROJECT_ID}/apply-markup-rate` && method === 'POST') {

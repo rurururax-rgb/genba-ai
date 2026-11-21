@@ -73,9 +73,16 @@ const num = (v: unknown) => (v == null ? null : Number(v))
  * 保存済みの行が、今回の要求と同じ中身か。並び順（再送では置く位置を決め直す）・売価（掛け率の変更で変わる）は比べない
  */
 export function sameImportContent(existing: ExistingRow, row: ImportInsertRow): boolean {
-  return existing.project_id === row.project_id
-    && (existing.group_id ?? null) === row.group_id
-    && existing.source === 'import'
+  return samePlace(existing, row) && sameValues(existing, row)
+}
+
+/** 同じ案件・同じ工種か（違えば「別の工種・案件に登録済み」と案内する） */
+function samePlace(existing: ExistingRow, row: ImportInsertRow): boolean {
+  return existing.project_id === row.project_id && (existing.group_id ?? null) === row.group_id
+}
+
+function sameValues(existing: ExistingRow, row: ImportInsertRow): boolean {
+  return existing.source === 'import'
     && existing.name === row.name
     && num(existing.quantity) === num(row.quantity)
     && existing.unit === row.unit
@@ -93,7 +100,7 @@ type Client = {
 }
 
 export type IdempotentInsertResult =
-  | { kind: 'ok'; items: Record<string, unknown>[]; created: number; replayed: number }
+  | { kind: 'ok'; items: Record<string, unknown>[]; created: number; replayed: number; replayedIds: string[] }
   | { kind: 'unavailable' }
   | { kind: 'error'; status: number; body: { error: string; code?: string; not_saved: boolean; import_request_id?: string } }
 
@@ -125,15 +132,18 @@ export async function insertImportRowsIdempotent(supabase: Client, companyId: st
       if (e.deleted_at != null) {
         return { kind: 'error', status: 409, body: { error: 'この明細は以前に登録され、その後削除されています。もう一度追加する場合は、取り込みパネルで確認してから追加してください', code: 'import_request_deleted', not_saved: true, import_request_id: row.import_request_id } }
       }
-      if (!sameImportContent(e, row)) {
-        return { kind: 'error', status: 409, body: { error: 'この明細は前回の送信で、違う内容で登録されています。見積の明細を確かめてください', code: 'import_request_conflict', not_saved: true, import_request_id: row.import_request_id } }
+      if (!samePlace(e, row)) {
+        return { kind: 'error', status: 409, body: { error: 'この明細は前回の送信で、別の工種（または別の案件）に登録されています。見積を確かめ、この工種にも入れる場合は取り込みパネルで確認してから追加してください', code: 'import_request_conflict', not_saved: true, import_request_id: row.import_request_id } }
+      }
+      if (!sameValues(e, row)) {
+        return { kind: 'error', status: 409, body: { error: 'この明細は前回の送信で、違う内容（品名・数量・単位・原価など）で登録されています。見積の明細を確かめてください', code: 'import_request_conflict', not_saved: true, import_request_id: row.import_request_id } }
       }
     }
 
     const missing = rows.filter(r => !existing.has(r.import_request_id))
     if (missing.length === 0) {
       const items = rows.map(r => strip(existing.get(r.import_request_id)!))
-      return { kind: 'ok', items, created: inserted.size, replayed: rows.length - inserted.size }
+      return { kind: 'ok', items, created: 0, replayed: rows.length, replayedIds: rows.map(r => r.import_request_id) }
     }
 
     // ── 足りない行だけ 1 文で登録する（失敗したら 1 件も入らない） ──
@@ -144,7 +154,8 @@ export async function insertImportRowsIdempotent(supabase: Client, companyId: st
     if (!res.error) {
       for (const r of (res.data ?? []) as ExistingRow[]) inserted.set(String(r.import_request_id).toLowerCase(), r)
       const items = rows.map(r => strip(inserted.get(r.import_request_id) ?? existing.get(r.import_request_id)!))
-      return { kind: 'ok', items, created: inserted.size, replayed: rows.length - inserted.size }
+      const replayedIds = rows.filter(r => !inserted.has(r.import_request_id)).map(r => r.import_request_id)
+      return { kind: 'ok', items, created: inserted.size, replayed: replayedIds.length, replayedIds }
     }
     // 同じ ID の同時登録と競合した → 保存済みの行を読み直して、同じ判定をやり直す
     // デッドロック（40P01）・直列化の失敗（40001）は文ごと取り消されている（1 件も入っていない）のでやり直す

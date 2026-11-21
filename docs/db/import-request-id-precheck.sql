@@ -1,6 +1,9 @@
 -- 見積書 OCR 取り込みの登録 ID（estimate_items.import_request_id）適用前の確認（読み取り専用）
 -- SQL Editor で実行する。何も書き込まない。
 
+-- ⓪ migration 履歴（20261122000001 が無いこと。あれば CLI か SQL Editor で適用済み。もう一度は適用しない）
+SELECT version FROM supabase_migrations.schema_migrations WHERE version IN ('20261121000002', '20261122000001') ORDER BY version;
+
 -- ① 列・制約がまだ無いこと（あれば適用済み。もう一度は適用しない）
 SELECT column_name, data_type, is_nullable
   FROM information_schema.columns

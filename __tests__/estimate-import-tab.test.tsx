@@ -101,7 +101,10 @@ async function readImages(files: File[]) {
   click(button('AIで読み取る'))
   await flush()
   // 登録 ID のための画像の SHA-256 は FileReader（次のタスク）で読むので、タイマーも進めて待つ
-  for (let i = 0; i < 5; i++) await act(async () => { await new Promise(r => setTimeout(r, 0)) })
+  for (let i = 0; i < 50; i++) {
+    await act(async () => { await new Promise(r => setTimeout(r, 0)) })
+    if (!container.textContent?.includes('読み取り中') && (cards().length > 0 || i >= 5)) break
+  }
   await flush()
 }
 
@@ -909,6 +912,10 @@ describe('登録 ID（import_request_id）', () => {
 })
 
 describe('登録 ID は案件・画像・行番号で決まる（再読み込み後の読み直しでも同じ）', () => {
+  beforeEach(async () => {
+    const m = await import('@/lib/estimate/import-result')
+    m.resetImportIdempotencyForTest()
+  })
   it('同じ画像を読み直すと同じ登録 ID、行が違えば別の ID', async () => {
     await readImages([img('p1.jpg')])
     const first = cards().map(c => startDrag(c).item?.import_request_id)
@@ -933,11 +940,58 @@ describe('登録 ID は案件・画像・行番号で決まる（再読み込み
     expect(await importRequestIdFor('p1', null, 0)).not.toBe(await importRequestIdFor('p1', null, 0))
   })
 
-  it('同じ画像から登録済みだった（replayed）ときは、二重に登録していないことを知らせる', async () => {
-    importReply = async () => json({ created: 0, replayed: 1, idempotent: true, items: [{ id: 'x', sort_order: 1 }] })
+  it('初めて送った候補が登録済みだった（再読み込みの前に追加済みなど）→ 二重に入れず、候補に残して知らせる。確認すると新しい登録 ID で別の明細として追加できる', async () => {
     await readImages([img('p1.jpg')])
+    const rid = startDrag(cards()[0]).item!.import_request_id!
+    importReply = async () => json({ created: 0, replayed: 1, replayed_request_ids: [rid], idempotent: true, items: [{ id: 'x', sort_order: 1 }] })
     click(addBtnOf(cards()[0]))
     await flush()
     expect(container.textContent).toContain('登録済みの明細でした。二重には登録していません')
+    expect(cards()).toHaveLength(2)
+    expect(cards()[0].dataset.needsReview).toBe('true')
+    expect(cards()[0].textContent).toContain('この明細は登録済みです')
+    // 同じ商品を意図的にもう一度追加する
+    importReply = async () => json({ created: 1, replayed: 0, replayed_request_ids: [], idempotent: true, items: [{ id: 'y', sort_order: 2 }] })
+    click(addBtnOf(cards()[0]))
+    click(btnIn(cards()[0].querySelector('[data-testid=row-confirm]') as HTMLElement, '確認したので追加する'))
+    await flush()
+    expect(sentIds(1)[0]).toMatch(UUID)
+    expect(sentIds(1)[0]).not.toBe(rid)
+  })
+
+  it('結果の分からなかった送信の送り直しで保存済みが返ったら、同じ操作の成功として候補から消す（登録済みの注意は出さない）', async () => {
+    importReply = () => Promise.reject(new TypeError('Failed to fetch'))
+    await readImages([img('p1.jpg')])
+    click(addBtnOf(cards()[0]))
+    await flush()
+    const rid = sentIds(0)[0]!
+    importReply = async () => json({ created: 0, replayed: 1, replayed_request_ids: [rid], idempotent: true, items: [{ id: 'x', sort_order: 1 }] })
+    click(addBtnOf(cards()[0]))
+    click(btnIn(cards()[0].querySelector('[data-testid=row-confirm]') as HTMLElement, '確認したので追加する'))
+    await flush()
+    expect(sentIds(1)).toEqual([rid])
+    expect(container.textContent).not.toContain('この明細は登録済みです')
+    expect(container.textContent).not.toContain('登録済みの明細でした')
+    // 候補から消える（フェードの後）
+    await act(async () => { await new Promise(r => setTimeout(r, 800)) })
+    expect(cards().some(c => c.textContent?.includes('洗面化粧台'))).toBe(false)
+  })
+
+  it('ドラッグで結果が分からなかった候補は、ドラッグの送り直しであることを見積エディタに伝える（import_request_retry）', async () => {
+    await readImages([img('p1.jpg')])
+    expect(startDrag(cards()[0]).item?.import_request_retry).toBe(false)
+    const importId = startDrag(cards()[0]).item!._importId
+    act(() => { window.dispatchEvent(new CustomEvent('genba:import-item-failed', { detail: { importId, error: '通信が途切れ', uncertain: true } })) })
+    click(addBtnOf(cards()[0]))
+    click(btnIn(cards()[0].querySelector('[data-testid=row-confirm]') as HTMLElement, '確認済みにする'))
+    expect(startDrag(cards()[0]).item?.import_request_retry).toBe(true)
+  })
+
+  it('見積エディタから「登録済み」（alreadyRegistered）の通知を受けたら、その候補に登録済みの注意を出す', async () => {
+    await readImages([img('p1.jpg')])
+    const importId = startDrag(cards()[0]).item!._importId
+    act(() => { window.dispatchEvent(new CustomEvent('genba:import-item-failed', { detail: { importId, error: '登録済み', alreadyRegistered: true } })) })
+    expect(cards()[0].dataset.needsReview).toBe('true')
+    expect(cards()[0].textContent).toContain('この明細は登録済みです')
   })
 })

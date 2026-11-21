@@ -126,8 +126,8 @@ function dragEvent(type: string, token: string) {
 }
 
 /** 取り込みパネルの明細を、明細 n の直後へドロップする（jsdom は座標が 0 なので、dragover した行の直後になる） */
-async function dropAfter(n: number, importId: string, name: string, cost: number | null = 100000, requestId?: string) {
-  const token = startImportDrag({ projectId: P, item: { _importId: importId, name, quantity: 1, unit: '台', cost_price: cost, vendor_name: '架空設備', memo: '', ...(requestId ? { import_request_id: requestId } : {}) }, check: () => null })
+async function dropAfter(n: number, importId: string, name: string, cost: number | null = 100000, requestId?: string, retry = false) {
+  const token = startImportDrag({ projectId: P, item: { _importId: importId, name, quantity: 1, unit: '台', cost_price: cost, vendor_name: '架空設備', memo: '', ...(requestId ? { import_request_id: requestId, import_request_retry: retry } : {}) }, check: () => null })
   await act(async () => { rowEl(n).dispatchEvent(dragEvent('dragover', token)) })
   await act(async () => { rowEl(n).dispatchEvent(dragEvent('drop', token)) })
   await flush()
@@ -510,5 +510,42 @@ describe('登録 ID（import_request_id）', () => {
     await flush(10)
     expect(rowsNamed('架空 給湯器')).toHaveLength(1)
     expect(movedIds()).toEqual(['imp-1'])
+  })
+})
+
+describe('登録済みだった（replayed）ときの扱い', () => {
+  const RID = '22222222-3333-4444-8555-666666666666'
+  beforeEach(() => { seq = 300 })
+
+  it('初めて送った候補が登録済みだった → 二重に入れず、候補に残す（alreadyRegistered）。見積には保存済みの明細を出す', async () => {
+    db.items = [row(201, 0), row(202, 1), row(203, 2), row(350, 5, { name: '架空 給湯器', source: 'import' })]
+    await renderTab()
+    autoImport = () => json({ created: 0, replayed: 1, replayed_request_ids: [RID], idempotent: true, items: [row(350, 5, { name: '架空 給湯器', source: 'import' })] })
+    await dropAfter(203, 'imp-1', '架空 給湯器', 100000, RID)
+    await flush(10)
+    expect(rowsNamed('架空 給湯器')).toHaveLength(1)
+    expect(movedIds()).toEqual([])
+    expect(failedEvents()).toEqual([expect.objectContaining({ importId: 'imp-1', alreadyRegistered: true })])
+    expect(document.body.textContent).toContain('二重には登録していません')
+  })
+
+  it('結果の分からなかった候補の送り直し（import_request_retry）で登録済みが返ったら、同じ操作の成功（moved）', async () => {
+    await renderTab()
+    autoImport = body => { const r = insertIntoDb(body); return json({ created: 0, replayed: 1, replayed_request_ids: [RID], idempotent: true, items: [r] }) }
+    await dropAfter(203, 'imp-1', '架空 給湯器', 100000, RID, true)
+    await flush(10)
+    expect(movedIds()).toEqual(['imp-1'])
+    expect(failedEvents()).toEqual([])
+  })
+
+  it('同じ操作の中の自動の送り直しで登録済みが返ったら、成功（moved）', async () => {
+    noteImportResponse({ idempotent: true })
+    await renderTab()
+    let n = 0
+    autoImport = body => { n++; if (n === 1) { insertIntoDb(body); return lost() } return json({ created: 0, replayed: 1, replayed_request_ids: [RID], idempotent: true, items: [db.items.at(-1)] }) }
+    await dropAfter(203, 'imp-1', '架空 給湯器', 100000, RID)
+    await flush(1000)
+    expect(movedIds()).toEqual(['imp-1'])
+    expect(failedEvents()).toEqual([])
   })
 })

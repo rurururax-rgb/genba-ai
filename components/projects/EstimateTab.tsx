@@ -30,7 +30,7 @@ import { DetachableEstimateImportPanel } from './DetachableEstimateImportPanel'
 import { isImportDrag, onImportDragEnd, resolveImportDrop, type ImportDragItem } from '@/lib/estimate/import-drag'
 import { mergeSavedItems, pendingSlots, savedItemsFrom, type PendingDrop } from '@/lib/estimate/pending-drops'
 import {
-  IDEMPOTENT_RETRY_MS, IMPORT_CONFLICT_CODES, classifyImportResponse, findSavedImport, isImportIdempotent, type ImportSignature,
+  IDEMPOTENT_RETRY_MS, IMPORT_CONFLICT_CODES, classifyImportResponse, findSavedImport, isImportIdempotent, replayedRequestIds, type ImportSignature,
 } from '@/lib/estimate/import-result'
 
 // ── 型定義 ────────────────────────────────────────────────
@@ -2717,16 +2717,20 @@ export function EstimateTab({ projectId, legacyRugsDocuments = false }: {
         await fetch('/api/estimate-items/import', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body }).catch(() => null),
       )
       let outcome = await send()
+      let retried = false
       // 結果が分からないとき、登録 API が登録 ID で二重登録を防げると分かっていれば、同じ ID で 1 回だけ送り直す
       // （保存済みなら保存済みの明細が返る。列の無い DB には送り直さない＝二重に入るため）
       if (outcome.kind === 'unknown' && row.import_request_id && isImportIdempotent() && mountedRef.current) {
         await new Promise(r => setTimeout(r, IDEMPOTENT_RETRY_MS))
         outcome = await send()
+        retried = true
       }
 
       if (outcome.kind === 'saved') {
-        const replayed = (outcome.body as { replayed?: unknown } | null)?.replayed
-        if (typeof replayed === 'number' && replayed > 0) showImportDropNotice('この明細は登録済みでした（前回の送信で保存されていました）。二重には登録していません')
+        // 初めて送ったのに登録済みだった（再読み込みの前などに追加済み）: 二重に入れず、候補はパネルに残して知らせる。
+        // 結果の分からなかった送信の送り直しなら、同じ操作の成功として扱う
+        const alreadyRegistered = !retried && !row.import_request_retry && !!row.import_request_id
+          && replayedRequestIds(outcome.body).has(row.import_request_id.toLowerCase())
         const saved = savedItemsFrom<EstimateItem>(outcome.body, 1)
         if (saved) {
           saved.forEach(i => attributedIdsRef.current.add(i.id))
@@ -2735,6 +2739,11 @@ export function EstimateTab({ projectId, legacyRugsDocuments = false }: {
         } else {
           // 保存された明細が返らなかった（古いサーバー・本文の途中で切れた）ときは従来どおり読み直す
           await reload()
+        }
+        if (alreadyRegistered) {
+          showImportDropNotice('この明細は登録済みです（再読み込みの前や別の画面で追加済み）。二重には登録していません')
+          if (importId) window.dispatchEvent(new CustomEvent('genba:import-item-failed', { detail: { importId, error: 'この明細は登録済みです。二重には登録していません。もう一度追加する場合は、この明細の確認欄から追加してください', alreadyRegistered: true } }))
+          return
         }
         succeeded()
         return

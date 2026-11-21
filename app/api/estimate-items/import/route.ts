@@ -179,7 +179,7 @@ export async function POST(request: NextRequest) {
       const client = supabase as unknown as Parameters<typeof insertImportRowsIdempotent>[0]
       const r = await insertImportRowsIdempotent(client, company_id, rows.map((row, i) => ({ ...row, import_request_id: ids[i] })), RETURN_COLUMNS)
       if (r.kind === 'ok') {
-        return NextResponse.json({ created: r.created, replayed: r.replayed, idempotent: true, items: r.items })
+        return NextResponse.json({ created: r.created, replayed: r.replayed, replayed_request_ids: r.replayedIds, idempotent: true, items: r.items })
       }
       if (r.kind === 'error') {
         if (r.status >= 500) console.error('[estimate-items/import] idempotent insert error:', r.body.error)

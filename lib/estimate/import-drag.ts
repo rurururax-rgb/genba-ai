@@ -26,6 +26,8 @@ export type ImportDragItem = {
   memo: string
   /** 取り込み候補の登録 ID（再送では同じ ID。登録 API が同じ ID の明細を 1 行だけにする） */
   import_request_id?: string
+  /** 前回の送信の結果が分からなかった候補の送り直しか（保存済みが返っても、同じ操作の成功として扱う） */
+  import_request_retry?: boolean
 }
 
 type Session = {

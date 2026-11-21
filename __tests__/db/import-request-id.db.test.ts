@@ -8,6 +8,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import type { Client } from 'pg'
 import { NextRequest } from 'next/server'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -126,7 +127,7 @@ describe('登録 API: 同じ登録 ID の再送', () => {
     // 再送（並び順は送り直しで変わりうる。保存済みの位置のまま返す）
     const again = await post({ project_id: PA1, group_id: GA1, sort_order: 7000, items: [{ ...ITEM, import_request_id: id }] })
     expect(again.status).toBe(200)
-    expect(again.json).toMatchObject({ created: 0, replayed: 1, idempotent: true })
+    expect(again.json).toMatchObject({ created: 0, replayed: 1, replayed_request_ids: [id], idempotent: true })
     expect(again.json.items![0]).toMatchObject({ id: saved.id, sort_order: 5000 })
     expect(await rowsWith(id)).toHaveLength(1)
   })
@@ -156,10 +157,12 @@ describe('登録 API: 同じ登録 ID の再送', () => {
     expect(await count()).toBe(before)
   })
 
-  it('同じ ID でも案件・工種が違えば 409（別の案件・工種へ入れない）', async () => {
+  it('同じ ID でも案件・工種が違えば 409（別の案件・工種へ入れない）。別の工種に登録済みであることを案内する', async () => {
     const id = randomUUID()
     await post({ project_id: PA1, group_id: GA1, items: [{ ...ITEM, import_request_id: id }] })
-    expect((await post({ project_id: PA1, group_id: GA1B, items: [{ ...ITEM, import_request_id: id }] })).status).toBe(409)
+    const other = await post({ project_id: PA1, group_id: GA1B, items: [{ ...ITEM, import_request_id: id }] })
+    expect(other.status).toBe(409)
+    expect(other.json).toMatchObject({ code: 'import_request_conflict', import_request_id: id, error: expect.stringContaining('別の工種') })
     expect((await post({ project_id: PA2, group_id: null, items: [{ ...ITEM, import_request_id: id }] })).status).toBe(409)
     expect(await rowsWith(id)).toHaveLength(1)
   })
@@ -275,6 +278,24 @@ describe('同時送信（別々の DB 接続から同じ ID）', () => {
     await Promise.all(conns.map(c => c.end()))
   })
 
+  it('一括追加と個別追加が同じ ID で同時に来ても、各 ID は 1 行だけ（両方とも成功し、同じ明細を返す）', async () => {
+    const conns = await Promise.all(Array.from({ length: 4 }, () => server.connect()))
+    const ids = Array.from({ length: 3 }, () => randomUUID())
+    pool = [...conns]
+    const bulk = { project_id: PA1, group_id: null, items: ids.map((id, k) => ({ ...ITEM, name: `架空 一括${k}`, import_request_id: id })) }
+    const singles = ids.map((id, k) => ({ project_id: PA1, group_id: null, items: [{ ...ITEM, name: `架空 一括${k}`, import_request_id: id }] }))
+    const results = await Promise.all([post(bulk), ...singles.map(b => post(b))])
+    expect(results.map(r => r.status)).toEqual([200, 200, 200, 200])
+    for (const [k, id] of ids.entries()) {
+      const rows = await rowsWith(id)
+      expect(rows).toHaveLength(1)
+      expect(results[0].json.items![k].id).toBe(rows[0].id)
+      expect(results[k + 1].json.items![0].id).toBe(rows[0].id)
+    }
+    expect(results.reduce((n, r) => n + Number(r.json.created), 0)).toBe(3)
+    await Promise.all(conns.map(c => c.end()))
+  })
+
   it('一括追加どうしが一部の ID で重なって同時に来ても、各 ID は 1 行だけ', async () => {
     const conns = await Promise.all(Array.from({ length: 3 }, () => server.connect()))
     const ids = Array.from({ length: 6 }, () => randomUUID())
@@ -352,17 +373,116 @@ describe('migration 未適用の DB（アプリを先に出した場合）', () 
   })
 })
 
-describe('ロールバック', () => {
-  it('制約 → 列の順に削除でき、既存の明細は残る', async () => {
-    await server.createDatabase('rollback_check')
-    const c = await server.connect('rollback_check')
-    await applyFullSchema(c)
+describe('SQL Editor 用スクリプト（docs/db/import-request-id-*.sql）と migration 管理', () => {
+  const APPLY = readFileSync('docs/db/import-request-id-sql-editor-apply.sql', 'utf8')
+  const ROLLBACK = readFileSync('docs/db/import-request-id-sql-editor-rollback.sql', 'utf8')
+  const PRECHECK = readFileSync('docs/db/import-request-id-precheck.sql', 'utf8')
+  const VERIFY = readFileSync('docs/db/import-request-id-verify.sql', 'utf8')
+  const MIGRATION_SQL = readFileSync(`supabase/migrations/${MIGRATION}`, 'utf8')
+  let n = 0
+
+  /** migration 未適用・履歴の表あり（本番の SQL Editor 適用前と同じ状態）の DB */
+  async function editorDb() {
+    const name = `editor_${++n}`
+    await server.createDatabase(name)
+    const c = await server.connect(name)
+    await applyFullSchema(c, { skip: [MIGRATION] })
     await seed(c)
-    await c.query(`INSERT INTO estimate_items (project_id, company_id, name, import_request_id) VALUES ($1, $2, 'x', $3), ($1, $2, 'y', NULL)`, [PA1, COMPANY_A, randomUUID()])
-    const { readFileSync } = await import('node:fs')
-    const sql = readFileSync('docs/db/import-request-id-sql-editor-rollback.sql', 'utf8')
-    await c.query(sql)
-    expect((await c.query(`SELECT count(*)::int AS n FROM information_schema.columns WHERE table_name = 'estimate_items' AND column_name = 'import_request_id'`)).rows[0].n).toBe(0)
-    expect(Number((await c.query('SELECT count(*)::int AS n FROM estimate_items')).rows[0].n)).toBe(2)
+    await c.query(`INSERT INTO estimate_items (project_id, company_id, name, source) VALUES ($1, $2, '既存の明細', 'manual'), ($1, $2, '既存の明細2', 'import')`, [PA1, COMPANY_A])
+    await c.query(`CREATE SCHEMA supabase_migrations;
+      CREATE TABLE supabase_migrations.schema_migrations (version text PRIMARY KEY, statements text[], name text);
+      INSERT INTO supabase_migrations.schema_migrations (version) VALUES ('20261121000001'), ('20261121000002');`)
+    return c
+  }
+  /** 全文を 1 回で流す（SQL Editor と同じ）。失敗したら ROLLBACK して投げる。最後の SELECT の行を返す */
+  async function run(c: Client, sql: string) {
+    try {
+      const r = await c.query(sql) as unknown as Array<{ command: string; rows: Record<string, unknown>[] }> | { rows: Record<string, unknown>[] }
+      const list = Array.isArray(r) ? r : [r]
+      return list.filter(x => 'command' in x ? x.command === 'SELECT' : true).at(-1)?.rows ?? []
+    } catch (e) {
+      await c.query('ROLLBACK').catch(() => undefined)
+      throw e
+    }
+  }
+  const state = async (c: Client) => (await c.query(`SELECT
+      (SELECT count(*)::int FROM supabase_migrations.schema_migrations WHERE version = '20261122000001') AS history_rows,
+      (SELECT count(*)::int FROM information_schema.columns WHERE table_name = 'estimate_items' AND column_name = 'import_request_id') AS column_rows,
+      (SELECT count(*)::int FROM pg_constraint WHERE conname = 'estimate_items_company_import_request_key') AS constraint_rows,
+      (SELECT count(*)::int FROM estimate_items) AS items`)).rows[0]
+
+  it('適用スクリプトの migration 本体は migration ファイルと 1 文字も違わない', () => {
+    const start = APPLY.indexOf('-- >>> MIGRATION BODY\n')
+    const end = APPLY.lastIndexOf('-- <<< MIGRATION BODY')
+    expect(start).toBeGreaterThan(0)
+    expect(APPLY.slice(start + '-- >>> MIGRATION BODY\n'.length, end)).toBe(MIGRATION_SQL)
   })
+
+  it('precheck → apply → verify: 列・制約・履歴が 1 つずつ増え、既存の明細は変わらない', async () => {
+    const c = await editorDb()
+    const pre = await c.query(PRECHECK) as unknown as Array<{ rows: Record<string, unknown>[] }>
+    expect(pre[0].rows.map(r => r.version)).toEqual(['20261121000002'])   // 20261122000001 は未記録
+    expect(pre[1].rows).toEqual([])   // 列なし
+    expect(pre[2].rows).toEqual([])   // 制約なし
+    expect(await run(c, APPLY)).toEqual([{ history_rows: '1', column_rows: '1', constraint_rows: '1', with_request_id: '0' }])
+    expect(await state(c)).toEqual({ history_rows: 1, column_rows: 1, constraint_rows: 1, items: 2 })
+    expect((await c.query(`SELECT name FROM supabase_migrations.schema_migrations WHERE version = '20261122000001'`)).rows[0].name).toBe('add_import_request_id_to_estimate_items')
+    const v = await c.query(VERIFY) as unknown as Array<{ rows: Record<string, unknown>[] }>
+    expect(v[1].rows[0].def).toBe('UNIQUE (company_id, import_request_id)')
+    expect(v[2].rows[0]).toEqual({ rows: '2', with_request_id: '0' })
+    expect(v.at(-1)!.rows).toEqual([])   // 同じ会社で同じ ID が 2 行以上ない
+    await c.end()
+  })
+
+  it('二度目の apply は履歴で止まり、何も変えない（SQL Editor の二重適用を防ぐ）', async () => {
+    const c = await editorDb()
+    await run(c, APPLY)
+    await expect(run(c, APPLY)).rejects.toThrow(/already recorded/)
+    expect(await state(c)).toEqual({ history_rows: 1, column_rows: 1, constraint_rows: 1, items: 2 })
+    await c.end()
+  })
+
+  it('履歴が無いのに列・制約がある（migration を手で流した等）なら apply は止まる', async () => {
+    const c = await editorDb()
+    await c.query(MIGRATION_SQL)
+    await expect(run(c, APPLY)).rejects.toThrow(/history is missing/)
+    expect(await state(c)).toEqual({ history_rows: 0, column_rows: 1, constraint_rows: 1, items: 2 })
+    await c.end()
+  })
+
+  it('適用済みの DB に migration ファイルをもう一度流すと（履歴を無視した CLI の再実行など）、制約の重複で失敗し、何も増えない', async () => {
+    const c = await editorDb()
+    await run(c, APPLY)
+    await c.query('BEGIN')
+    await expect(c.query(MIGRATION_SQL)).rejects.toMatchObject({ code: '42P07' })
+    await c.query('ROLLBACK')
+    expect(await state(c)).toEqual({ history_rows: 1, column_rows: 1, constraint_rows: 1, items: 2 })
+    expect(Number((await c.query(`SELECT count(*)::int AS n FROM pg_constraint WHERE conrelid = 'estimate_items'::regclass AND contype = 'u' AND pg_get_constraintdef(oid) LIKE '%import_request_id%'`)).rows[0].n)).toBe(1)
+    await c.end()
+  })
+
+  it('rollback: 制約・列・履歴の 1 行だけを消す（明細は残る）。二度目はガードで止まり、適用し直せる', async () => {
+    const c = await editorDb()
+    await run(c, APPLY)
+    await c.query(`UPDATE estimate_items SET import_request_id = gen_random_uuid() WHERE name = '既存の明細2'`)
+    expect(await run(c, ROLLBACK)).toEqual([{ history_rows: '0', column_rows: '0', constraint_rows: '0' }])
+    expect(await state(c)).toEqual({ history_rows: 0, column_rows: 0, constraint_rows: 0, items: 2 })
+    expect((await c.query(`SELECT version FROM supabase_migrations.schema_migrations ORDER BY version`)).rows.map(r => r.version)).toEqual(['20261121000001', '20261121000002'])
+    await expect(run(c, ROLLBACK)).rejects.toThrow(/nothing to roll back/)
+    expect(await run(c, APPLY)).toEqual([{ history_rows: '1', column_rows: '1', constraint_rows: '1', with_request_id: '0' }])
+    await c.end()
+  })
+
+  it('estimate_items を使っているトランザクションがあれば、5 秒でロック待ちを諦めて全体を取り消す（55P03）', async () => {
+    const c = await editorDb()
+    const name = (await c.query('SELECT current_database() AS d')).rows[0].d as string
+    const other = await server.connect(name)
+    await other.query('BEGIN')
+    await other.query('LOCK TABLE estimate_items IN ACCESS SHARE MODE')
+    await expect(run(c, APPLY)).rejects.toMatchObject({ code: '55P03' })
+    await other.query('ROLLBACK')
+    expect(await state(c)).toEqual({ history_rows: 0, column_rows: 0, constraint_rows: 0, items: 2 })
+    expect(await run(c, APPLY)).toEqual([{ history_rows: '1', column_rows: '1', constraint_rows: '1', with_request_id: '0' }])
+    await other.end(); await c.end()
+  }, 30_000)
 })

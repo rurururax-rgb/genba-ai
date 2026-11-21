@@ -9,8 +9,8 @@ import {
 import { checkEstimateImageFile, formatMegabytes, prepareEstimateImage, type PreparedImage } from '@/lib/estimate/ocr-image'
 import { IMPORT_DRAG_TYPE, endImportDrag, startImportDrag } from '@/lib/estimate/import-drag'
 import {
-  IDEMPOTENT_RETRY_MS, IMPORT_CONFLICT_CODES, IMPORT_CONFLICT_WARNING, UNKNOWN_SAVE_WARNING,
-  classifyImportResponse, fileSha256, importRequestIdFor, isImportIdempotent, newImportRequestId,
+  IDEMPOTENT_RETRY_MS, IMPORT_CONFLICT_CODES, IMPORT_CONFLICT_WARNING, IMPORT_REGISTERED_WARNING, UNKNOWN_SAVE_WARNING,
+  classifyImportResponse, fileSha256, importRequestIdFor, isImportIdempotent, newImportRequestId, replayedRequestIds,
 } from '@/lib/estimate/import-result'
 import { EstimateSourceViewer } from './EstimateSourceViewer'
 
@@ -44,8 +44,11 @@ type CandidateRow = {
    * 登録 API が同じ ID の明細を 1 行だけにする。新しくするのは、登録済み（409）と分かったうえで人が別の明細として追加するときだけ
    */
   requestId: string
-  /** 同じ登録 ID が違う内容で登録済み・削除済み（409）。人が確認したら新しい登録 ID で送る */
-  requestConflict?: boolean
+  /**
+   * 同じ登録 ID の明細が登録済み。人が確認したら新しい登録 ID で（別の明細として）送る。
+   * 'conflict' = 違う内容・別の工種・削除済み（409） / 'registered' = 初めて送ったのに登録済みだった（再読み込みの前などに追加済み）
+   */
+  requestConflict?: 'conflict' | 'registered' | false
   messages: OcrMessage[]
 }
 
@@ -75,17 +78,17 @@ function withReview(r: Omit<CandidateRow, 'messages'>): CandidateRow {
   })
   // 結果の分からなかった追加・登録済みと分かった追加は「要確認」にする（「確認したので追加する」まで追加・ドラッグできない）
   const extra: OcrMessage[] = [
-    ...(r.requestConflict ? [{ level: 'warn' as const, text: IMPORT_CONFLICT_WARNING }] : []),
+    ...(r.requestConflict ? [{ level: 'warn' as const, text: r.requestConflict === 'registered' ? IMPORT_REGISTERED_WARNING : IMPORT_CONFLICT_WARNING }] : []),
     ...(r.saveUnknown && !r.requestConflict ? [{ level: 'warn' as const, text: UNKNOWN_SAVE_WARNING }] : []),
   ]
   return { ...r, messages: [...extra, ...messages] }
 }
 
 /** 同じ登録 ID が登録済み（409）と分かった行。確認するまで追加させない */
-function markRequestConflict(r: CandidateRow): CandidateRow {
+function markRequestConflict(r: CandidateRow, kind: 'conflict' | 'registered' = 'conflict'): CandidateRow {
   const { messages: _m, ...rest } = r
   void _m
-  return withReview({ ...rest, requestConflict: true, acked: false })
+  return withReview({ ...rest, requestConflict: kind, acked: false })
 }
 
 /** 前回の追加の結果が分からなかった行を、もう一度確認するまで追加できないようにする */
@@ -303,9 +306,10 @@ export function EstimateImportTab({ projectId, wide = false }: Props) {
       fadeRemove(importId, runRef.current)
     }
     const failed = (e: Event) => {
-      const { importId, error: msg, uncertain, conflict } = (e as CustomEvent<{ importId: string; error?: string; uncertain?: boolean; conflict?: boolean }>).detail
+      const { importId, error: msg, uncertain, conflict, alreadyRegistered } = (e as CustomEvent<{ importId: string; error?: string; uncertain?: boolean; conflict?: boolean; alreadyRegistered?: boolean }>).detail
       markAdding([importId], false)
-      if (conflict) setRows(prev => prev.map(r => (r.id === importId ? markRequestConflict(r) : r)))
+      if (alreadyRegistered) setRows(prev => prev.map(r => (r.id === importId ? markRequestConflict(r, 'registered') : r)))
+      else if (conflict) setRows(prev => prev.map(r => (r.id === importId ? markRequestConflict(r) : r)))
       else if (uncertain) setRows(prev => prev.map(r => (r.id === importId ? markSaveUnknown(r) : r)))
       setError(msg || '見積への追加に失敗しました')
     }
@@ -503,7 +507,8 @@ export function EstimateImportTab({ projectId, wide = false }: Props) {
     }))
   }
 
-  async function postImport(targets: CandidateRow[]): Promise<boolean> {
+  /** 登録する。見積に入った（この操作で登録した・送り直しで保存済みと分かった）候補の ID を返す。入らなければ null */
+  async function postImport(targets: CandidateRow[]): Promise<string[] | null> {
     // 確認で登録 ID を新しくした行があるので、送る直前の行（rowsRef）から作る
     const latest = targets.map(t => rowsRef.current.find(r => r.id === t.id) ?? t)
     const body = JSON.stringify({ project_id: projectId, items: latest.map(toImportItem) })
@@ -512,20 +517,29 @@ export function EstimateImportTab({ projectId, wide = false }: Props) {
       '追加に失敗しました。通信状態を確認してもう一度お試しください',
     )
     let outcome = await send()
+    let retried = false
     // 結果が分からないとき、登録 API が登録 ID で二重登録を防げると分かっていれば、同じ ID で 1 回だけ送り直す
     if (outcome.kind === 'unknown' && isImportIdempotent()) {
       await new Promise(r => setTimeout(r, IDEMPOTENT_RETRY_MS))
       outcome = await send()
+      retried = true
     }
     if (outcome.kind === 'saved') {
       // 保存された明細（DB の値）を一緒に渡す。見積エディタはそれを反映し、全件を読み直さない（無ければ読み直す）
-      const d = outcome.body as { items?: unknown; replayed?: unknown } | null
-      if (typeof d?.replayed === 'number' && d.replayed > 0) {
-        setNotices(prev => [...prev, `${d.replayed} 件は、この画像から登録済みの明細でした。二重には登録していません`])
-      }
+      const d = outcome.body as { items?: unknown } | null
       const items = Array.isArray(d?.items) && d.items.length === targets.length ? d.items : undefined
       window.dispatchEvent(new CustomEvent('genba:data-changed', { detail: { target_table: 'estimate_items', project_id: projectId, ...(items ? { items } : {}) } }))
-      return true
+      // 初めて送ったのに登録済みだった行（再読み込みの前などに追加済み）は、二重に入れず、候補に残して知らせる。
+      // 結果の分からなかった送信の送り直し（自動・人の確認後）なら、同じ操作の成功なので候補から消す
+      const replayed = replayedRequestIds(outcome.body)
+      const already = retried ? [] : latest.filter(r => replayed.has(r.requestId) && !r.saveUnknown)
+      if (already.length) {
+        const ids = new Set(already.map(r => r.id))
+        setRows(prev => prev.map(r => (ids.has(r.id) ? markRequestConflict(r, 'registered') : r)))
+        setNotices(prev => [...prev, `${already.length} 件は登録済みの明細でした。二重には登録していません（もう一度追加する場合は、その明細の確認欄から）`])
+      }
+      const alreadyIds = new Set(already.map(r => r.id))
+      return latest.filter(r => !alreadyIds.has(r.id)).map(r => r.id)
     }
     if (outcome.kind === 'rejected') {
       // 同じ登録 ID が登録済み（違う内容・削除済み）。見積を読み直させ、その行は確認するまで追加させない
@@ -536,14 +550,14 @@ export function EstimateImportTab({ projectId, wide = false }: Props) {
         setRows(prev => prev.map(r => (ids.has(r.id) ? markRequestConflict(r) : r)))
       }
       setError(outcome.error)
-      return false
+      return null
     }
     // 結果が分からない（通信が途切れた）: 保存されていることがあるので、見積を読み直させ、候補は確認するまで追加させない
     window.dispatchEvent(new CustomEvent('genba:data-changed', { detail: { target_table: 'estimate_items', project_id: projectId } }))
     const ids = new Set(targets.map(t => t.id))
     setRows(prev => prev.map(r => (ids.has(r.id) ? markSaveUnknown(r) : r)))
     setError('通信が途切れ、保存できたか確認できませんでした。見積を読み直しています。見積に同じ明細が入っていないか確かめてから、もう一度追加してください')
-    return false
+    return null
   }
 
   // 1件だけ追加（カードの「→ 追加」ボタン用）
@@ -555,7 +569,8 @@ export function EstimateImportTab({ projectId, wide = false }: Props) {
     const run = runRef.current
     markAdding([row.id], true)
     try {
-      if (await postImport([row])) { rememberImported([row.id]); fadeRemove(row.id, run) }
+      const done = await postImport([row])
+      if (done?.length) { rememberImported(done); done.forEach(id => fadeRemove(id, run)) }
     } finally {
       markAdding([row.id], false)
     }
@@ -573,7 +588,8 @@ export function EstimateImportTab({ projectId, wide = false }: Props) {
     const run = runRef.current
     markAdding(ids, true)
     try {
-      if (await postImport(targets)) { rememberImported(ids); ids.forEach(id => fadeRemove(id, run)) }
+      const done = await postImport(targets)
+      if (done?.length) { rememberImported(done); done.forEach(id => fadeRemove(id, run)) }
     } finally {
       markAdding(ids, false)
     }
@@ -986,6 +1002,7 @@ function ItemCard({ row, removing, adding, pending, onAdd, onAck, onChange, onSh
               name: row.name, quantity: row.quantity, unit: row.unit,
               cost_price: row.cost_price, vendor_name: row.vendor_name, memo: row.memo,
               import_request_id: row.requestId,
+              import_request_retry: !!row.saveUnknown,
             },
             check: dropCheck,
           })
