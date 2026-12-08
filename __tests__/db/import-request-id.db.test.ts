@@ -8,7 +8,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { readFileSync, readdirSync } from 'node:fs'
 import type { Client } from 'pg'
 import { NextRequest } from 'next/server'
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -485,4 +485,63 @@ describe('SQL Editor 用スクリプト（docs/db/import-request-id-*.sql）と 
     expect(await run(c, APPLY)).toEqual([{ history_rows: '1', column_rows: '1', constraint_rows: '1', with_request_id: '0' }])
     await other.end(); await c.end()
   }, 30_000)
+})
+
+describe('本番の状況確認 SQL（docs/db/import-request-id-status.sql）', () => {
+  const STATUS = readFileSync('docs/db/import-request-id-status.sql', 'utf8')
+  const PR65 = ['20261121000001_restrict_db_function_privileges.sql', '20261121000002_one_company_per_user.sql']
+
+  it('リポジトリの migration の一覧が、migration ファイルと一致する（ファイルを足したら SQL も直す）', () => {
+    const files = readdirSync('supabase/migrations').filter(f => f.endsWith('.sql')).map(f => f.replace(/_.*$/, '').replace(/\.sql$/, '')).sort()
+    const listed = [...STATUS.matchAll(/\('(\d+)'\)/g)].map(m => m[1])
+    expect(listed).toEqual(files)
+  })
+
+  /** READ ONLY トランザクションで実行する（書き込みがあればエラーになる） */
+  async function readOnly(c: Client) {
+    await c.query('BEGIN READ ONLY')
+    try { return (await c.query(STATUS)).rows as Array<{ section: string; item: string; detail: string }> } finally { await c.query('ROLLBACK') }
+  }
+
+  it('PR #65・#68 が未適用で、履歴に欠け・リポジトリに無い version がある DB でも、読み取りだけで状況を出す', async () => {
+    await server.createDatabase('status_before')
+    const c = await server.connect('status_before')
+    await applyFullSchema(c, { skip: [...PR65, MIGRATION] })
+    await c.query(`CREATE SCHEMA supabase_migrations;
+      CREATE TABLE supabase_migrations.schema_migrations (version text PRIMARY KEY, statements text[], name text);
+      INSERT INTO supabase_migrations.schema_migrations (version) VALUES ('20260705000001'), ('20261016000001'), ('20990101000000');`)
+    const rows = await readOnly(c)
+    const get = (section: string, item: string) => rows.find(r => r.section === section && r.item === item)?.detail
+    expect(get('1 repo_migration', '20261016000001')).toBe('recorded=true')
+    expect(get('1 repo_migration', '20261010000001')).toBe('recorded=false')
+    expect(get('1 repo_migration', '20261121000001')).toBe('recorded=false')
+    expect(get('1 repo_migration', '20261122000001')).toBe('recorded=false')
+    expect(get('2 history_only', '20990101000000')).toBe('not in repository')
+    expect(get('2 history_summary', 'rows / latest')).toBe('3 / 20990101000000')
+    expect(get('4 pr65_constraint', 'company_members_user_id_key')).toBe('(none)')
+    expect(get('4 pr65_function', 'create_company_with_owner(text)')).toMatch(/authenticated=X/)
+    expect(get('5 pr68_column', 'estimate_items.import_request_id')).toBe('(none)')
+    expect(get('5 pr68_constraint', 'estimate_items_company_import_request_key')).toBe('(none)')
+    // PR-4b（20261016000001）の UNIQUE (id, project_id) は出る。PR #68 の制約は無い
+    expect(rows.filter(r => r.section === '5 pr68_unique_on_estimate_items').map(r => r.item)).toEqual(['estimate_items_id_project_id_key', 'estimate_items_pkey'])
+    expect(get('6 estimate_items', 'rows / total_size')).toMatch(/^0 \//)
+    await c.end()
+  })
+
+  it('PR #65・#68 が適用済みの DB では、実体がそろっていることを出す', async () => {
+    await server.createDatabase('status_after')
+    const c = await server.connect('status_after')
+    await applyFullSchema(c)
+    await c.query(`CREATE SCHEMA supabase_migrations;
+      CREATE TABLE supabase_migrations.schema_migrations (version text PRIMARY KEY, statements text[], name text);
+      INSERT INTO supabase_migrations.schema_migrations (version) VALUES ('20261121000001'), ('20261121000002'), ('20261122000001');`)
+    const rows = await readOnly(c)
+    const get = (section: string, item: string) => rows.find(r => r.section === section && r.item === item)?.detail
+    expect(get('1 repo_migration', '20261122000001')).toBe('recorded=true')
+    expect(get('4 pr65_constraint', 'company_members_user_id_key')).toBe('UNIQUE (user_id)')
+    expect(get('4 pr65_function', 'create_company_with_owner(text)')).toMatch(/anon=- \| authenticated=-/)
+    expect(get('5 pr68_column', 'estimate_items.import_request_id')).toBe('uuid | nullable=YES')
+    expect(get('5 pr68_constraint', 'estimate_items_company_import_request_key')).toBe('UNIQUE (company_id, import_request_id) | validated=true')
+    await c.end()
+  })
 })

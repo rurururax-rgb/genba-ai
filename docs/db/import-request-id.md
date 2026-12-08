@@ -166,3 +166,80 @@ migration とアプリの順番は、どちらが先でも動く。
 - 適用済みの DB に migration ファイルを再実行すると、42P07 で失敗し、何も増えない。
 - rollback の後、二度目の rollback はガードで止まり、適用し直せる。
 - ロック待ち（55P03）では全体を取り消す。
+
+## 7. 本番適用前の確認（2026-12-08 時点。本番 DB には未接続）
+
+### 本番の Supabase プロジェクト
+- 本番（`genba-ai-two.vercel.app`）の公開 JS に埋め込まれた Supabase URL のプロジェクト ref は `gmyqvmgpjnzyiqrphvcu`。
+  - ローカルの `.env.local` と同じ。localhost の開発サーバーも本番 DB を使う。
+  - 確かめたのは画面（ブラウザ）側の公開 URL だけ。Vercel のサーバー側の環境変数は、ダッシュボード（2 段階認証）で人間が確かめる。
+- リポジトリには `supabase/config.toml` も `supabase link` の記録も無い。
+  - `supabase db push` を使うには、`supabase link` と DB のパスワードが別に要る。
+
+### 状況確認 SQL（読み取り専用）
+- `docs/db/import-request-id-status.sql` を本番の SQL Editor で 1 回実行する（実行には人間の許可が要る）。
+- 出すもの：
+  - ① リポジトリの全 migration（39 件）ごとの履歴の有無
+  - ② 履歴にあってリポジトリに無い version
+  - ③ 履歴テーブルの列
+  - ④ PR #65 の 2 件の実体（関数の権限・`company_members_user_id_key`・2 社以上に所属する利用者の数）
+  - ⑤ PR #68 の列・制約
+  - ⑥ estimate_items の行数・大きさ・RLS・トリガー
+  - ⑦ PostgREST の自動の再読み込み（イベントトリガー）
+  - ⑧ 30 秒を超えるトランザクション
+- 隔離ローカル PostgreSQL で、READ ONLY トランザクションのまま実行できることを `npm run test:db` で確かめている。
+
+### supabase db push を使わない理由
+- `db push` は、履歴に無い**すべての**ローカル migration を流す。1 つだけを選んで流すことはできない。
+- そのため、本番で未記録の migration があれば、PR #68 と一緒に流れる。
+  - PR #65 の 2 件は、マージ時点で「未適用」。本番の状況は未確認。
+  - 以前の手順書には、P1-1 などで「実体はあるが履歴が無い」可能性の記載がある。
+  - デモデータ投入（`20260711000001_demo_setup`・`20260711000006_seed_company_estimate_items`）が未記録なら、**本番に架空データが入る**おそれがある。
+- `--include-all` を付けると、最新の履歴より古い未記録の migration も流す。
+- 履歴にあってリポジトリに無い version があれば止まり、`migration repair` を求められる。
+- 既存の手順（P1-2〜P1-4・KI-001・KI-002）もすべて「`supabase db push` は使わない・SQL Editor で個別に適用」としている。
+
+### 推奨する手順（SQL Editor による個別適用）
+| 比べる点 | SQL Editor（`import-request-id-sql-editor-apply.sql`） | CLI（`supabase db push`） |
+|---|---|---|
+| 流すもの | 20261122000001 だけ | 履歴に無いすべての migration |
+| 事前の確かめ | ガード（履歴・列・制約）・適用前の状態の記録 | 無し（`--dry-run` で一覧だけ見られる） |
+| 適用後の照合 | 同じトランザクションで、既存の制約・RLS・権限・トリガー・行数を照合 | 無し |
+| 履歴 | 成功したときだけ登録 | CLI が登録 |
+| PostgREST | `NOTIFY pgrst` を送る | Supabase のイベントトリガー任せ |
+| 必要なもの | ダッシュボードへのログイン | `supabase link`・DB のパスワード |
+
+PR #65 と PR #68 は独立している（触る表が違う）。
+- PR #65 が未適用の DB でも、#68 の apply → rollback → apply が通る。#65 の履歴・制約も増えない（隔離 DB で確認済み）。
+- 履歴の並びをそろえるため、PR #65 を先に適用することを推奨する（PR-4a → PR-4b と同じ考え方）。
+  - #65 の適用は、#65 の手順書（`function-privileges.md`）で別に承認を得る。
+
+### PostgREST と `idempotent: true` の確認
+`idempotent: true` が返るには、次のすべてが必要：
+1. 列・制約がある（verify SQL）。
+2. PostgREST が新しい列を読み込んでいる。
+   - 適用スクリプトが `NOTIFY pgrst, 'reload schema'` を送る（Supabase のイベントトリガーがあれば、DDL でも通知される）。
+   - 読み込まれていない間は、登録 API が列の無いエラー（42703 / PGRST204）を受け、**登録 ID なしの従来の登録に切り替わる**（`idempotent: false`）。登録は止まらない。
+3. PR #68 のアプリが本番に配信されている。
+4. 画面が全行に登録 ID を付けて送る（PR #68 の画面）。
+
+確認方法：
+- **読み取りだけで見る:** ログイン済みの画面のセッションで `GET /rest/v1/estimate_items?select=import_request_id&limit=0` を呼ぶ。
+  - 200 なら読み込み済み。
+  - 400（42703）なら未読み込み。
+- **書き込みを伴う最終確認:** 架空の案件に取り込み明細を 1 件追加し、応答の `idempotent: true` を見る。後片付けで削除する。これは書き込みなので、別に承認を得る。
+
+### 本番適用時のリスク
+- **書き込みの停止:** 一意インデックスを作る間、estimate_items への書き込みが止まる（行数に比例。⑥で確かめる）。lock_timeout 5 秒を超えれば、全体が取り消される。
+- **開発環境への影響:** 本番 DB を localhost の開発サーバーも使っているため、適用は開発中の画面にも反映される（列が増えるだけ。影響なし）。
+- **画面の判定の段階:** PR #66 だけを先に配信すると、#66 の画面は「エラー本文つきの 500 = 未登録」と判定する。#66 の API は、Supabase との通信断でもエラー本文つきの 500 を返すため、その間はまれに誤判定がありうる。
+  - → #66 と #68 は**一度の配信で出す**（下記の順序）。
+- **履歴の並び:** #65 より先に #68 を適用すると、後から CLI を使ったときに「最新より古い未記録の migration」が生じる（このプロジェクトは CLI を使わない）。
+
+### PR #66・#68 の安全な順序（すべて人間の承認後）
+1. 状況確認 SQL を実行し、結果を人間が確かめる。
+2. （必要なら）PR #65 の 2 件を、#65 の手順書で適用する。
+3. PR #68 の migration を、SQL Editor のスクリプトで適用する → verify SQL。
+4. PR #68 を、PR #66 のブランチ（`perf/ocr-drop-fast`）へマージする。
+5. PR #66（#68 を含む）を main へマージする → 本番デプロイを **1 回**だけ行う。
+6. 読み取りの確認（`select=import_request_id&limit=0`）を行う。続けて、承認を得てから、架空の案件で `idempotent: true` を確かめる。
