@@ -738,7 +738,11 @@ describe('SQL Editor 用スクリプト（docs/db/ki-002-pr4b-ledger-estimate-it
     ])
     expect(cols.filter(r => r.column_name === 'project_id').map(r => [r.table_name, r.nullable]))
       .toEqual([['cost_ledger_items', false], ['estimate_items', false]])
-    expect(cons.map(r => r.conname)).toEqual(['cost_ledger_items_estimate_item_id_fkey', 'estimate_items_pkey'])
+    // ④ は estimate_items の主キー・一意制約をすべて出す。全 migration 適用後の DB では、
+    // 見積書 OCR の登録 ID の一意制約（20261122000001）も出る。PR-4b の制約名はまだ使われていないこと
+    expect(cons.map(r => r.conname)).toEqual(['cost_ledger_items_estimate_item_id_fkey', 'estimate_items_company_import_request_key', 'estimate_items_pkey'])
+    expect(cons.map(r => r.conname)).not.toContain('estimate_items_id_project_id_key')
+    expect(cons.map(r => r.conname)).not.toContain('cost_ledger_items_estimate_item_project_fkey')
     expect(refs).toEqual([{
       ref: 'R3 cost_ledger_items.estimate_item_id', with_ref: '3', blocking_orphan: '0', blocking_target_null: '0',
       blocking_mismatch: '1', info_live_to_deleted_item: '0', info_deleted_ledger_rows: '1',
