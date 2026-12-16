@@ -32,6 +32,15 @@ describe('getCategoryPalette', () => {
     expect(normalizeCategory('防水')).toBeNull()
   })
 
+  it('継承プロパティ名（constructor・__proto__・toString・hasOwnProperty など）は工種と誤認せず既定色', () => {
+    for (const name of ['constructor', '__proto__', 'toString', 'hasOwnProperty', 'valueOf', 'isPrototypeOf', ' constructor ']) {
+      expect(normalizeCategory(name)).toBeNull()
+      const p = getCategoryPalette(name)
+      expect(p).toBe(DEFAULT_PALETTE)
+      for (const v of [p.bg, p.border, p.text, p.accent]) expect(v).toMatch(/^#[0-9A-F]{6}$/i)
+    }
+  })
+
   it('色はすべて正しい #RRGGBB', () => {
     for (const c of [...SCHEDULE_CATEGORIES, null]) {
       const p = getCategoryPalette(c)

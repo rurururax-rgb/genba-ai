@@ -118,6 +118,24 @@ describe('バー：工種の色', () => {
     expect(getCategoryPalette('大工').bg).not.toBe(getCategoryPalette('電気').bg)
   })
 
+  it('継承プロパティ名の工種（constructor など）でも描画エラーにならず既定色・凡例は「未分類・その他」', () => {
+    const names = ['constructor', '__proto__', 'toString', 'hasOwnProperty']
+    const odd = names.map((c, i) => mk(`x${i}`, `架空の工程${i}`, { category: c, start_date: '2026-12-15', end_date: '2026-12-16' }))
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    render({ items: odd, draftItems: [{ ...DRAFTS[0], category: '__proto__' }] })
+    expect(errors).not.toHaveBeenCalled()
+    errors.mockRestore()
+    for (let i = 0; i < names.length; i++) {
+      const row = rowOf(`架空の工程${i}`)
+      expect(barSegments(row)[0].style.background).toBe(rgb(DEFAULT_PALETTE.bg))
+      expect(row.querySelector('td')!.textContent).toContain(names[i])
+    }
+    expect(barSegments(rowOf('架空の塗装'))[0].style.background).toMatch(/^rgba\(238, 242, 247/)
+    const legend = container.querySelector('[aria-label="工種の色分け"]')!
+    expect(legend.textContent).toContain('未分類・その他')
+    for (const n of names) expect(legend.textContent).not.toContain(n)
+  })
+
   it('凡例に表示中の工種と未分類が出る', () => {
     render()
     const legend = container.querySelector('[aria-label="工種の色分け"]')!

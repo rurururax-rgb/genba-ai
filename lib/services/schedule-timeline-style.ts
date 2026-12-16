@@ -50,14 +50,16 @@ export const DELAYED_COLOR = '#DC2626'
  * 空・未知の工種は DEFAULT_PALETTE。
  */
 export function getCategoryPalette(category: string | null | undefined): BarPalette {
-  return CATEGORY_PALETTES[normalizeCategory(category) ?? ''] ?? DEFAULT_PALETTE
+  const key = normalizeCategory(category)
+  return key !== null ? CATEGORY_PALETTES[key] : DEFAULT_PALETTE
 }
 
 /** 配色の決まる工種名（既知の工種に当てはまらなければ null） */
 export function normalizeCategory(category: string | null | undefined): string | null {
   const c = (category ?? '').trim()
   if (!c) return null
-  if (CATEGORY_PALETTES[c]) return c
+  // 自身のプロパティだけを見る（'constructor'・'__proto__'・'toString' などの継承プロパティを工種と誤認しない）
+  if (Object.hasOwn(CATEGORY_PALETTES, c)) return c
   for (const key of Object.keys(CATEGORY_PALETTES)) {
     if (c.includes(key)) return key
   }
