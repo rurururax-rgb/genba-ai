@@ -587,3 +587,111 @@ export function detectConflictIds(items: ConflictableItem[]): Set<string> {
   }
   return conflictedIds
 }
+
+// ── 休業日にかかる工程（開始・終了が休業日／休業日だけにある工程） ────────
+//
+// 工程編集フォームでは休業日にも登録でき、休業日設定の変更で既存の工程が休業日に重なることもある。
+// 既存の working slot 計算は「開始・終了が稼働スロット上」を前提にしているため、そのまま使うと
+//   - 休業日だけの工程は稼働スロット数 0 → countWorkingSlots() が 1 として扱い、1 日工程が半日になる
+//   - 開始が休業日の工程は、移動すると休業日の分だけずれる
+// ここではそれらの工程だけを扱う。開始・終了とも稼働スロット上の工程は既存の関数をそのまま使う（仕様を変えない）。
+// どの関数も、利用者のドラッグ操作の結果を計算するだけで、既存の工程を自動で書き換えない。
+
+export type NonWorkingInfo = {
+  /** 工程が覆う稼働スロット数（0 もありうる。countWorkingSlots と違い 1 に切り上げない） */
+  workingSlots:  number
+  /** 工程が覆うカレンダー上のスロット数（休業日も数える） */
+  calendarSlots: number
+  /** 開始スロットが休業日 */
+  startOff:      boolean
+  /** 終了スロットが休業日 */
+  endOff:        boolean
+  /** すべて休業日（稼働スロットが 0） */
+  allOff:        boolean
+}
+
+/** 工程が休業日にどうかかっているか。日付が無い・開始 > 終了なら null */
+export function getNonWorkingInfo(dates: ItemDates, options: ScheduleCalendarOptions): NonWorkingInfo | null {
+  if (!dates.start_date || !dates.end_date) return null
+  const startAbs = datePeriodToAbsSlot(dates.start_date, dates.start_period, dates.start_date)
+  const endAbs   = datePeriodToAbsSlot(dates.end_date,   dates.end_period,   dates.start_date)
+  if (endAbs < startAbs) return null
+  let working = 0
+  let cursor: SlotInfo = { date: dates.start_date, period: dates.start_period }
+  for (let i = startAbs; i <= endAbs && i - startAbs < 2000; i++) {
+    if (isWorkingSlot(cursor, options)) working++
+    cursor = advanceOneSlot(cursor)
+  }
+  return {
+    workingSlots:  working,
+    calendarSlots: endAbs - startAbs + 1,
+    startOff:      !isWorkingDay(dates.start_date, options),
+    endOff:        !isWorkingDay(dates.end_date, options),
+    allOff:        working === 0,
+  }
+}
+
+/** 開始または終了が休業日にある工程か（ドラッグで専用の計算を使う工程） */
+export function touchesNonWorking(info: NonWorkingInfo | null): boolean {
+  return info !== null && (info.startOff || info.endOff)
+}
+
+/**
+ * 開始・終了の一方が休業日で、稼働スロットを 1 つ以上含む工程の移動。
+ * 最初の稼働スロットを基準に workingDelta だけ動かし、稼働スロット数（工期）を保つ。
+ * 例: 日曜 AM〜月曜 PM（稼働 2 スロット）を +1 → 月曜 PM〜火曜 AM
+ */
+export function moveItemTouchingNonWorking(
+  item:         ItemDates,
+  workingDelta: number,
+  options:      ScheduleCalendarOptions,
+): ItemDates {
+  const info = getNonWorkingInfo(item, options)
+  if (!info || info.workingSlots === 0 || workingDelta === 0) return item
+  const anchor   = nextWorkingSlot({ date: item.start_date, period: item.start_period }, options)
+  const newStart = advanceWorkingSlots(anchor, workingDelta, options)
+  const newEnd   = advanceWorkingSlots(newStart, info.workingSlots - 1, options)
+  return {
+    start_date: newStart.date, start_period: newStart.period,
+    end_date:   newEnd.date,   end_period:   newEnd.period,
+  }
+}
+
+/**
+ * 休業日だけにある工程（稼働スロット 0）を、指定した稼働日へ置く。
+ * - 開始の AM/PM は元のまま（AM 開始の 1 日工程は AM〜PM の 1 日のまま。PM 開始の半日工程は PM の半日）
+ * - 工期はカレンダー上のスロット数を稼働スロット数として保つ（日曜の 1 日工程 → 稼働日の 1 日。半日 → 半日）
+ * targetDate が休業日なら、その後の最初の稼働日に置く。
+ */
+export function placeNonWorkingItemOn(
+  item:       ItemDates,
+  targetDate: string,
+  options:    ScheduleCalendarOptions,
+): ItemDates {
+  const info = getNonWorkingInfo(item, options)
+  if (!info) return item
+  const newStart = nextWorkingSlot({ date: targetDate, period: item.start_period }, options)
+  const newEnd   = advanceWorkingSlots(newStart, info.calendarSlots - 1, options)
+  return {
+    start_date: newStart.date, start_period: newStart.period,
+    end_date:   newEnd.date,   end_period:   newEnd.period,
+  }
+}
+
+/**
+ * リサイズの基準をそろえる。休業日にある開始（終了）は、最初（最後）の稼働スロットから数える。
+ * 反対側の端は変えない（終了が休業日の工程の開始をリサイズしても、終了は休業日のまま）。
+ * 開始・終了とも稼働スロット上の工程はそのまま返す。
+ */
+export function anchorForResize(
+  item:    ItemDates,
+  side:    'start' | 'end',
+  options: ScheduleCalendarOptions,
+): ItemDates {
+  if (side === 'start') {
+    const s = nextWorkingSlot({ date: item.start_date, period: item.start_period }, options)
+    return { ...item, start_date: s.date, start_period: s.period }
+  }
+  const e = previousWorkingSlot({ date: item.end_date, period: item.end_period }, options)
+  return { ...item, end_date: e.date, end_period: e.period }
+}

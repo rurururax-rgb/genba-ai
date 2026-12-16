@@ -11,6 +11,8 @@ import {
   getTimelineColumns, getTimelineTotalWidth,
   buildColumnLayout, pointerXToSlot,
   DEFAULT_CALENDAR,
+  getNonWorkingInfo, touchesNonWorking, moveItemTouchingNonWorking, placeNonWorkingItemOn, anchorForResize,
+  type NonWorkingInfo,
   type ItemDates, type TimelineColumn, type ScheduleCalendarOptions,
   type ColumnLayout,
   SLOT_WIDTH, NON_WORKING_WIDTH,
@@ -48,6 +50,10 @@ type DragState = {
   startWorkingSlotIndex:  number | null
   currentDeltaSlots:      number
   didMove:                boolean
+  // 休業日にかかる工程（開始・終了が休業日、または休業日だけ）。null なら通常の工程
+  nonWorking:             NonWorkingInfo | null
+  // 休業日だけの工程の移動先：ポインターの下にある稼働日（休業日の列の上なら null）
+  targetDate:             string | null
 }
 
 type Props = {
@@ -75,6 +81,9 @@ const STATUS_LABELS: Record<string, string> = {
   planned: '予定', confirmed: '確定', in_progress: '施工中', done: '完了', delayed: '遅延',
 }
 const DRAFT_CHIP = { bg: '#E0F2FE', text: '#0369A1' }
+
+/** 休業日にかかる工程の強調色（橙。遅延の赤・重複の ⚠ と区別する） */
+const OFF_DAY_COLOR = '#D97706'
 
 const ROW_HEIGHT = 56   // 工程 1 行の高さ（左列 3 行・バー内 2 行が収まる）
 const BAR_INSET  = 6    // セル上下からバーまでの余白
@@ -110,7 +119,19 @@ function formatDates(d: ItemDates, which: 'start' | 'end'): string | null {
 // delta = working slot ordinal difference (non-working days excluded).
 // Uses advanceWorkingSlots internally, so crossing weekends/holidays is correct.
 function applyDrag(orig: ItemDates, ds: DragState, options: ScheduleCalendarOptions): ItemDates {
+  // 休業日だけの工程：ポインターの下の稼働日へ置く（AM/PM と工期を保つ）。リサイズはできない
+  if (ds.nonWorking?.allOff) {
+    return ds.type === 'move' && ds.targetDate ? placeNonWorkingItemOn(orig, ds.targetDate, options) : orig
+  }
   if (ds.currentDeltaSlots === 0) return orig
+  // 開始・終了が休業日の工程：最初（最後）の稼働スロットを基準にする
+  if (touchesNonWorking(ds.nonWorking)) {
+    switch (ds.type) {
+      case 'move':         return moveItemTouchingNonWorking(orig, ds.currentDeltaSlots, options)
+      case 'resize-start': return resizeItemStartByWorking(anchorForResize(orig, 'start', options), ds.currentDeltaSlots, options)
+      case 'resize-end':   return resizeItemEndByWorking(anchorForResize(orig, 'end', options), ds.currentDeltaSlots, options)
+    }
+  }
   switch (ds.type) {
     case 'move':         return shiftItemByWorkingSlots(orig, ds.currentDeltaSlots, options)
     case 'resize-start': return resizeItemStartByWorking(orig, ds.currentDeltaSlots, options)
@@ -120,10 +141,14 @@ function applyDrag(orig: ItemDates, ds: DragState, options: ScheduleCalendarOpti
 
 function snapDates(
   newDates:  ItemDates,
-  type:      DragType,
+  ds:        DragState,
   origDates: ItemDates,
   options:   ScheduleCalendarOptions,
 ): ItemDates {
+  const type = ds.type
+  // 休業日にかかる工程の移動は、applyDrag の結果がすでに稼働スロット上（工期を保った値）。
+  // snapMoveToWorking は稼働スロット 0 の工程を 1 スロットとして扱うため使わない
+  if (type === 'move' && (ds.nonWorking?.allOff || touchesNonWorking(ds.nonWorking))) return newDates
   switch (type) {
     case 'move':         return snapMoveToWorking(origDates, newDates, options)
     case 'resize-end':   return snapResizeEndToWorking(newDates, options)
@@ -136,6 +161,27 @@ function getEffectiveDates(orig: ItemDates, itemId: string, ds: DragState | null
   return applyDrag(orig, ds, options)
 }
 
+/** 休業日にかかる工程の短い説明（左列・ツールチップ用）。かかっていなければ null */
+function nonWorkingNote(info: NonWorkingInfo | null): string | null {
+  if (!info) return null
+  if (info.allOff) return '休業日のみ'
+  if (info.startOff && info.endOff) return '開始・終了が休業日'
+  if (info.startOff) return '開始が休業日'
+  if (info.endOff) return '終了が休業日'
+  return null
+}
+
+function sameDates(a: ItemDates, b: ItemDates): boolean {
+  return a.start_date === b.start_date && a.start_period === b.start_period
+    && a.end_date === b.end_date && a.end_period === b.end_period
+}
+
+/** タイムライン座標の下にある稼働日（休業日の列・範囲外なら null） */
+function workingDateAt(timelineX: number, layout: ColumnLayout[]): string | null {
+  const col = layout.find(c => timelineX >= c.xStart && timelineX < c.xEnd)
+  return col && col.type === 'slot' ? col.date : null
+}
+
 // カラムがバーのアクティブ範囲内か
 function isColActive(col: TimelineColumn, d: ItemDates): boolean {
   if (!d.start_date || !d.end_date || d.start_date > d.end_date) return false
@@ -146,15 +192,9 @@ function isColActive(col: TimelineColumn, d: ItemDates): boolean {
   return true
 }
 
-function isColBarStart(col: TimelineColumn, d: ItemDates): boolean {
-  return col.type === 'slot' && col.date === d.start_date && col.period === d.start_period
-}
-
-function isColBarEnd(col: TimelineColumn, d: ItemDates): boolean {
-  return col.type === 'slot' && col.date === d.end_date && col.period === d.end_period
-}
-
 type BarInfo = {
+  firstSlotIdx:   number   // ビュー内最初の稼働列（無ければ -1）
+  lastSlotIdx:    number   // ビュー内最後の稼働列（無ければ -1）
   firstActiveIdx: number   // ビュー内最初のアクティブ列
   lastActiveIdx:  number   // ビュー内最後のアクティブ列
   hasLeftClip:    boolean
@@ -171,10 +211,16 @@ function getBarInfo(d: ItemDates, columns: TimelineColumn[]): BarInfo | null {
 
   let firstActive = -1
   let lastActive  = -1
+  let firstSlot   = -1
+  let lastSlot    = -1
   for (let i = 0; i < columns.length; i++) {
     if (isColActive(columns[i], d)) {
       if (firstActive < 0) firstActive = i
       lastActive = i
+      if (columns[i].type === 'slot') {
+        if (firstSlot < 0) firstSlot = i
+        lastSlot = i
+      }
     }
   }
   if (firstActive < 0) return null
@@ -187,7 +233,7 @@ function getBarInfo(d: ItemDates, columns: TimelineColumn[]): BarInfo | null {
     totalWidthPx += columns[i].type === 'slot' ? SLOT_WIDTH : NON_WORKING_WIDTH
   }
 
-  return { firstActiveIdx: firstActive, lastActiveIdx: lastActive, hasLeftClip, hasRightClip, totalWidthPx }
+  return { firstSlotIdx: firstSlot, lastSlotIdx: lastSlot, firstActiveIdx: firstActive, lastActiveIdx: lastActive, hasLeftClip, hasRightClip, totalWidthPx }
 }
 
 // ── メインコンポーネント ─────────────────────────────────────
@@ -291,17 +337,21 @@ export function ScheduleTimeline({
       //   → scroll 前後・休業日列横断・auto-pan すべてで正確
       const el = containerRef.current
       let deltaSlots = 0
-      if (el && ds.startWorkingSlotIndex !== null) {
+      let targetDate: string | null = null
+      if (el) {
         const rect      = el.getBoundingClientRect()
         const timelineX = (e.clientX - rect.left - LEFT_WIDTH) + el.scrollLeft
         const curSlot   = pointerXToSlot(timelineX, colLayoutRef.current)
-        if (curSlot) {
+        if (curSlot && ds.startWorkingSlotIndex !== null) {
           deltaSlots = curSlot.workingSlotIndex - ds.startWorkingSlotIndex
         }
+        // 休業日だけの工程は、ポインターが稼働日の列の上にあるときだけ移動先とする（休業日の列の上で離しても動かさない）
+        if (ds.nonWorking?.allOff) targetDate = workingDateAt(timelineX, colLayoutRef.current)
       }
 
       const didMove = Math.abs(e.clientX - ds.startPointerX) >= 4
-      const changed = deltaSlots !== ds.currentDeltaSlots || didMove !== ds.didMove
+      const changed = deltaSlots !== ds.currentDeltaSlots || didMove !== ds.didMove || targetDate !== ds.targetDate
+      ds.targetDate        = targetDate
       ds.currentDeltaSlots = deltaSlots
       ds.didMove           = didMove
       ds.currentPointerX   = e.clientX
@@ -317,13 +367,16 @@ export function ScheduleTimeline({
       setDragState(null)
       document.body.style.userSelect = ''
 
-      if (!ds.didMove || ds.currentDeltaSlots === 0) return
+      if (!ds.didMove) return
+      if (ds.nonWorking?.allOff ? ds.targetDate === null : ds.currentDeltaSlots === 0) return
 
       didDragRef.current = true
       setTimeout(() => { didDragRef.current = false }, 100)
 
       const rawDates     = applyDrag(ds.originalDates, ds, optionsRef.current)
-      const snappedDates = snapDates(rawDates, ds.type, ds.originalDates, optionsRef.current)
+      const snappedDates = snapDates(rawDates, ds, ds.originalDates, optionsRef.current)
+      // 休業日にかかる工程で、結果が元と同じなら保存しない（通常の工程の扱いは従来どおり）
+      if (ds.nonWorking && sameDates(snappedDates, ds.originalDates)) return
 
       if (ds.isDraft) {
         onDraftDragCompleteRef.current?.(ds.itemId, snappedDates)
@@ -369,6 +422,11 @@ export function ScheduleTimeline({
       startWorkingSlotIndex,
       currentDeltaSlots:    0,
       didMove:              false,
+      nonWorking:           (() => {
+        const info = getNonWorkingInfo(originalDates, optionsRef.current)
+        return info && (info.allOff || touchesNonWorking(info)) ? info : null
+      })(),
+      targetDate:           null,
     }
     dragRef.current = ds
     setDragState({ ...ds })
@@ -533,17 +591,18 @@ export function ScheduleTimeline({
               const statusLabel = STATUS_LABELS[item.status] ?? item.status
               const isConflict = liveConflictIds.has(item.id)
               const isDragging = dragState?.itemId === item.id && !dragState.isDraft && dragState.didMove
+              const offNote    = nonWorkingNote(getNonWorkingInfo(origDates, options))
 
               return (
                 <tr key={item.id} style={{ borderBottom: '1px solid #EEF1F6' }}>
                   <td style={stickyTd} onClick={() => {
                     if (didDragRef.current) { didDragRef.current = false; return }
                     onItemClick(item)
-                  }} title={buildBarTooltip({ name: item.name, category: item.category, vendorName: item.vendor_name, statusLabel, memo: item.memo, conflicted: isConflict })}>
+                  }} title={buildBarTooltip({ name: item.name, category: item.category, vendorName: item.vendor_name, statusLabel, memo: item.memo, conflicted: isConflict, note: offNote })}>
                     <RowHeader
                       name={item.name} nameColor="#1e3a5f"
                       vendorName={item.vendor_name} category={item.category} palette={palette}
-                      chipLabel={statusLabel} chip={status} conflicted={isConflict}
+                      chipLabel={statusLabel} chip={status} conflicted={isConflict} offNote={offNote}
                     />
                   </td>
                   <BarCells
@@ -553,10 +612,10 @@ export function ScheduleTimeline({
                     label={item.name} vendorName={item.vendor_name} memo={item.memo}
                     tooltip={buildBarTooltip({
                       name: item.name, category: item.category, vendorName: item.vendor_name, statusLabel,
-                      start: formatDates(effDates, 'start'), end: formatDates(effDates, 'end'), memo: item.memo, conflicted: isConflict,
+                      start: formatDates(effDates, 'start'), end: formatDates(effDates, 'end'), memo: item.memo, conflicted: isConflict, note: offNote,
                     })}
                     conflicted={isConflict} itemId={item.id} originalDates={origDates}
-                    didDragRef={didDragRef} startDragFn={startDrag}
+                    didDragRef={didDragRef} startDragFn={startDrag} options={options}
                     onClickFn={() => onItemClick(item)}
                   />
                 </tr>
@@ -570,17 +629,18 @@ export function ScheduleTimeline({
               const palette    = getCategoryPalette(item.category)
               const isConflict = liveConflictIds.has(item._draft_id)
               const isDragging = dragState?.itemId === item._draft_id && dragState.isDraft && dragState.didMove
+              const offNote    = nonWorkingNote(getNonWorkingInfo(origDates, options))
 
               return (
                 <tr key={item._draft_id} style={{ borderBottom: '1px solid #EEF1F6' }}>
                   <td style={{ ...stickyTd, background: '#F0F9FF' }} onClick={() => {
                     if (didDragRef.current) { didDragRef.current = false; return }
                     onDraftClick?.(item)
-                  }} title={buildBarTooltip({ name: item.name, isDraft: true, category: item.category, vendorName: item.vendor_name, memo: item.memo, conflicted: isConflict })}>
+                  }} title={buildBarTooltip({ name: item.name, isDraft: true, category: item.category, vendorName: item.vendor_name, memo: item.memo, conflicted: isConflict, note: offNote })}>
                     <RowHeader
                       name={item.name} nameColor="#0369A1"
                       vendorName={item.vendor_name} category={item.category} palette={palette}
-                      chipLabel="AI案" chip={DRAFT_CHIP} conflicted={isConflict}
+                      chipLabel="AI案" chip={DRAFT_CHIP} conflicted={isConflict} offNote={offNote}
                     />
                   </td>
                   <BarCells
@@ -590,10 +650,10 @@ export function ScheduleTimeline({
                     label={item.name} vendorName={item.vendor_name} memo={item.memo}
                     tooltip={buildBarTooltip({
                       name: item.name, isDraft: true, category: item.category, vendorName: item.vendor_name,
-                      start: formatDates(effDates, 'start'), end: formatDates(effDates, 'end'), memo: item.memo, conflicted: isConflict,
+                      start: formatDates(effDates, 'start'), end: formatDates(effDates, 'end'), memo: item.memo, conflicted: isConflict, note: offNote,
                     })}
                     conflicted={isConflict} itemId={item._draft_id} originalDates={origDates}
-                    didDragRef={didDragRef} startDragFn={startDrag}
+                    didDragRef={didDragRef} startDragFn={startDrag} options={options}
                     onClickFn={() => onDraftClick?.(item)}
                   />
                 </tr>
@@ -669,7 +729,7 @@ function CategoryLegend({ categories, hasDraft, hasDelayed }: {
 
 // ── 左列（工程名・業者名・状態） ──────────────────────────────
 
-function RowHeader({ name, nameColor, vendorName, category, palette, chipLabel, chip, conflicted }: {
+function RowHeader({ name, nameColor, vendorName, category, palette, chipLabel, chip, conflicted, offNote }: {
   name:       string
   nameColor:  string
   vendorName: string | null | undefined
@@ -678,6 +738,7 @@ function RowHeader({ name, nameColor, vendorName, category, palette, chipLabel, 
   chipLabel:  string
   chip:       { bg: string; text: string }
   conflicted: boolean
+  offNote?:   string | null
 }) {
   const vendor = (vendorName ?? '').trim()
   const cat    = (category ?? '').trim()
@@ -700,6 +761,11 @@ function RowHeader({ name, nameColor, vendorName, category, palette, chipLabel, 
           <span style={{ flexShrink: 0, fontSize: 10, fontWeight: 600, padding: '1px 5px', borderRadius: 4, background: chip.bg, color: chip.text, lineHeight: 1.4 }}>
             {chipLabel}
           </span>
+          {offNote && (
+            <span style={{ flexShrink: 0, fontSize: 10, fontWeight: 600, padding: '1px 5px', borderRadius: 4, background: '#FEF3C7', color: '#92400E', lineHeight: 1.4 }}>
+              {offNote}
+            </span>
+          )}
           {cat && (
             <span style={{ fontSize: 10, color: '#64748B', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{cat}</span>
           )}
@@ -714,7 +780,7 @@ function RowHeader({ name, nameColor, vendorName, category, palette, chipLabel, 
 function BarCells({
   columns, today, effDates, barInfo, isDragging, isDraft,
   palette, delayed, label, vendorName, memo, tooltip, conflicted, itemId, originalDates,
-  didDragRef, startDragFn, onClickFn,
+  didDragRef, startDragFn, onClickFn, options,
 }: {
   columns:       TimelineColumn[]
   today:         string
@@ -734,8 +800,19 @@ function BarCells({
   didDragRef:    React.MutableRefObject<boolean>
   startDragFn:   (e: React.PointerEvent, id: string, isDraft: boolean, orig: ItemDates, type: DragType) => void
   onClickFn:     () => void
+  options:       ScheduleCalendarOptions
 }) {
-  const plan = barInfo ? planBarLabel(barInfo.totalWidthPx, vendorName, memo) : null
+  // バーの文字は最初の稼働列から書く（開始が休業日のとき、12px の休業日の列とリサイズのつまみに重ねない）。
+  // 稼働列が無い工程（休業日だけ）は最初の列。開始が稼働列にある工程は従来どおり最初の列
+  const labelIdx    = barInfo ? (barInfo.firstSlotIdx >= 0 ? barInfo.firstSlotIdx : barInfo.firstActiveIdx) : -1
+  let labelOffsetPx = 0
+  if (barInfo) {
+    for (let i = barInfo.firstActiveIdx; i < labelIdx; i++) labelOffsetPx += columns[i].type === 'slot' ? SLOT_WIDTH : NON_WORKING_WIDTH
+  }
+  const plan = barInfo ? planBarLabel(barInfo.totalWidthPx - labelOffsetPx, vendorName, memo) : null
+  // 開始・終了が休業日、または休業日だけの工程（ドラッグ中は移動先の日程で判定）
+  const off        = getNonWorkingInfo(effDates, options)
+  const offFlagged = off !== null && (off.allOff || off.startOff || off.endOff)
   // 枠：AI 案は点線、遅延は赤の太線、それ以外は工種の色
   const borderColor = delayed ? DELAYED_COLOR : palette.border
   const bs          = isDraft ? '1.5px dashed' : delayed ? '2px solid' : '1px solid'
@@ -749,8 +826,12 @@ function BarCells({
         const active    = barInfo !== null && isColActive(col, effDates)
         const isStart   = barInfo !== null && colIdx === barInfo.firstActiveIdx
         const isEnd     = barInfo !== null && colIdx === barInfo.lastActiveIdx
-        const isActualStart = isColBarStart(col, effDates) && !barInfo?.hasLeftClip
-        const isActualEnd   = isColBarEnd(col, effDates)   && !barInfo?.hasRightClip
+        // リサイズのつまみは、ビュー内の最初／最後の稼働列に出す（開始・終了が休業日でも、隣の稼働日から伸縮できる）。
+        // 開始・終了が稼働スロット上の工程では、従来の「開始スロット／終了スロットの列」と同じ列になる
+        const isActualStart = barInfo !== null && colIdx === barInfo.firstSlotIdx && !barInfo.hasLeftClip
+        const isActualEnd   = barInfo !== null && colIdx === barInfo.lastSlotIdx  && !barInfo.hasRightClip
+        // 休業日にかかる工程の、休業日の部分は斜線と橙の枠で示す
+        const offSegment    = offFlagged && col.type === 'non-working'
 
         const isToday   = col.date === today
         const dow       = new Date(col.date + 'T12:00:00Z').getUTCDay()
@@ -780,26 +861,29 @@ function BarCells({
           >
             {active && (
               <div
-                onPointerDown={col.type === 'slot' ? e => {
+                // 休業日の列の部分もクリック・ドラッグできる（休業日だけの工程が操作できなくならないように）
+                onPointerDown={e => {
                   if (didDragRef.current) return
                   startDragFn(e, itemId, isDraft, originalDates, 'move')
-                } : undefined}
-                onClick={col.type === 'slot' ? () => {
+                }}
+                onClick={() => {
                   if (didDragRef.current) { didDragRef.current = false; return }
                   onClickFn()
-                } : undefined}
+                }}
                 title={isDragging ? undefined : tooltip}
                 style={{
                   position: 'absolute', top: BAR_INSET, bottom: BAR_INSET,
                   left:  isStart ? 2 : 0,
                   right: isEnd   ? 2 : 0,
-                  background: col.type === 'non-working' ? barBgOff : barBg,
-                  borderTop:    `${bs} ${borderColor}`,
-                  borderBottom: `${bs} ${borderColor}`,
-                  borderLeft:   isStart ? `${bs} ${borderColor}` : undefined,
-                  borderRight:  isEnd   ? `${bs} ${borderColor}` : undefined,
+                  background: offSegment
+                    ? `repeating-linear-gradient(135deg, ${withAlpha(palette.bg, 0.9)} 0 3px, ${withAlpha(OFF_DAY_COLOR, 0.45)} 3px 5px)`
+                    : col.type === 'non-working' ? barBgOff : barBg,
+                  borderTop:    `${offSegment ? '2px solid' : bs} ${offSegment ? OFF_DAY_COLOR : borderColor}`,
+                  borderBottom: `${offSegment ? '2px solid' : bs} ${offSegment ? OFF_DAY_COLOR : borderColor}`,
+                  borderLeft:   isStart ? `${offSegment ? '2px solid' : bs} ${offSegment ? OFF_DAY_COLOR : borderColor}` : undefined,
+                  borderRight:  isEnd   ? `${offSegment ? '2px solid' : bs} ${offSegment ? OFF_DAY_COLOR : borderColor}` : undefined,
                   borderRadius: radius,
-                  cursor: isDragging ? 'grabbing' : (col.type === 'slot' ? 'grab' : 'default'),
+                  cursor: isDragging ? 'grabbing' : 'grab',
                   opacity: isDragging ? 0.8 : 1,
                   boxShadow: isDragging ? '0 3px 10px rgba(0,0,0,0.15)' : undefined,
                   overflow: 'visible',
@@ -825,9 +909,9 @@ function BarCells({
                 )}
 
                 {/* バーの文字（最初に見えている列に置き、バーの幅で切る。クリック・ドラッグは下のバーが受ける） */}
-                {isStart && plan && (
+                {colIdx === labelIdx && plan && (
                   <div style={{
-                    position: 'absolute', left: BAR_LABEL_PADDING_LEFT - 2, top: 0, bottom: 0,
+                    position: 'absolute', left: BAR_LABEL_PADDING_LEFT - (isStart ? 2 : 0), top: 0, bottom: 0,
                     width: plan.widthPx,
                     display: 'flex', flexDirection: 'column', justifyContent: 'center',
                     overflow: 'hidden', pointerEvents: 'none', zIndex: 1,
@@ -853,6 +937,17 @@ function BarCells({
                       </div>
                     )}
                   </div>
+                )}
+
+                {/* 休業日だけの工程：細い列の右に注意を出す（同じ行の空いた部分。クリック・ドラッグは受けない） */}
+                {isStart && off?.allOff && (
+                  <span style={{
+                    position: 'absolute', left: (barInfo?.totalWidthPx ?? 0) + 2, top: 0, bottom: 0,
+                    display: 'flex', alignItems: 'center', gap: 4, whiteSpace: 'nowrap',
+                    fontSize: 11, fontWeight: 600, color: '#92400E', pointerEvents: 'none', zIndex: 1,
+                  }}>
+                    ◀ 休業日の工程（ドラッグで稼働日へ移動）
+                  </span>
                 )}
 
                 {/* 表示期間の右端で切れている */}
