@@ -15,6 +15,11 @@ import {
   type ColumnLayout,
   SLOT_WIDTH, NON_WORKING_WIDTH,
 } from '@/lib/services/schedule-slots'
+import {
+  getCategoryPalette, normalizeCategory, withAlpha, planBarLabel, buildBarTooltip,
+  DEFAULT_PALETTE, DELAYED_COLOR, BAR_LABEL_PADDING_LEFT,
+  type BarPalette,
+} from '@/lib/services/schedule-timeline-style'
 
 // ── 定数 ─────────────────────────────────────────────────────
 
@@ -56,19 +61,23 @@ type Props = {
   onDraftDragComplete?:  (draftId: string, dates: ItemDates) => void
 }
 
-// ── バー色 ─────────────────────────────────────────────────
+// ── 状態ラベル・行の高さ ────────────────────────────────────
+// バーの色は工種（category）で決める（schedule-timeline-style.ts）。状態は左列のラベルで示し、遅延はバーにも赤枠で出す。
 
-const BAR_COLORS: Record<string, { bg: string; border: string; text: string }> = {
-  planned:     { bg: '#EFF6FF', border: '#BFDBFE', text: '#1D4ED8' },
-  confirmed:   { bg: '#D1FAE5', border: '#6EE7B7', text: '#065F46' },
-  in_progress: { bg: '#DBEAFE', border: '#93C5FD', text: '#1D4ED8' },
-  done:        { bg: '#DCFCE7', border: '#86EFAC', text: '#166534' },
-  delayed:     { bg: '#FEE2E2', border: '#FCA5A5', text: '#991B1B' },
+const STATUS_CHIP: Record<string, { bg: string; text: string }> = {
+  planned:     { bg: '#EFF6FF', text: '#1D4ED8' },
+  confirmed:   { bg: '#D1FAE5', text: '#065F46' },
+  in_progress: { bg: '#DBEAFE', text: '#1D4ED8' },
+  done:        { bg: '#DCFCE7', text: '#166534' },
+  delayed:     { bg: '#FEE2E2', text: '#991B1B' },
 }
 const STATUS_LABELS: Record<string, string> = {
   planned: '予定', confirmed: '確定', in_progress: '施工中', done: '完了', delayed: '遅延',
 }
-const DRAFT_BAR = { bg: '#F0F9FF', border: '#7DD3FC', text: '#0369A1' }
+const DRAFT_CHIP = { bg: '#E0F2FE', text: '#0369A1' }
+
+const ROW_HEIGHT = 56   // 工程 1 行の高さ（左列 3 行・バー内 2 行が収まる）
+const BAR_INSET  = 6    // セル上下からバーまでの余白
 
 const DOW_JA = ['日', '月', '火', '水', '木', '金', '土']
 
@@ -89,6 +98,13 @@ function makeDraftDates(d: AIScheduleDraftItem): ItemDates {
     end_date:     d.end_date     ?? '',
     end_period:   d.end_period   ?? 'pm',
   }
+}
+
+function formatDates(d: ItemDates, which: 'start' | 'end'): string | null {
+  const date = which === 'start' ? d.start_date : d.end_date
+  if (!date) return null
+  const period = which === 'start' ? d.start_period : d.end_period
+  return `${date.slice(5).replace('-', '/')} ${period.toUpperCase()}`
 }
 
 // delta = working slot ordinal difference (non-working days excluded).
@@ -425,6 +441,13 @@ export function ScheduleTimeline({
         </span>
       </div>
 
+      {/* 凡例（表示中の工程にある工種だけ） */}
+      <CategoryLegend
+        categories={[...items.map(i => i.category), ...(draftItems ?? []).map(d => d.category)]}
+        hasDraft={hasDraft}
+        hasDelayed={items.some(i => i.status === 'delayed')}
+      />
+
       {/* 工程表テーブル */}
       <div ref={containerRef} style={{ overflowX: 'auto', borderRadius: 10, border: '1px solid #E8ECF6' }}>
         <table style={{
@@ -505,32 +528,33 @@ export function ScheduleTimeline({
               const origDates  = makeDates(item)
               const effDates   = getEffectiveDates(origDates, item.id, dragState, options)
               const barInfo    = getBarInfo(effDates, columns)
-              const bar        = BAR_COLORS[item.status] ?? BAR_COLORS.planned
+              const palette    = getCategoryPalette(item.category)
+              const status     = STATUS_CHIP[item.status] ?? STATUS_CHIP.planned
+              const statusLabel = STATUS_LABELS[item.status] ?? item.status
               const isConflict = liveConflictIds.has(item.id)
               const isDragging = dragState?.itemId === item.id && !dragState.isDraft && dragState.didMove
 
               return (
-                <tr key={item.id} style={{ borderBottom: '1px solid #F0F2F8' }}>
+                <tr key={item.id} style={{ borderBottom: '1px solid #EEF1F6' }}>
                   <td style={stickyTd} onClick={() => {
                     if (didDragRef.current) { didDragRef.current = false; return }
                     onItemClick(item)
-                  }} title={`${item.name}${item.vendor_name ? ' / ' + item.vendor_name : ''}`}>
-                    <div style={{ display: 'flex', alignItems: 'flex-start', gap: 4, minWidth: 0 }}>
-                      {isConflict && <span style={{ color: '#F59E0B', fontSize: 13, flexShrink: 0 }}>⚠</span>}
-                      <div style={{ minWidth: 0, flex: 1 }}>
-                        <div style={{ fontSize: 12, fontWeight: 600, color: '#1e3a5f', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{item.name}</div>
-                        {item.vendor_name && <div style={{ fontSize: 11, color: '#64748B', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{item.vendor_name}</div>}
-                        <div style={{ display: 'inline-block', marginTop: 2, fontSize: 10, fontWeight: 600, padding: '1px 5px', borderRadius: 3, background: bar.bg, color: bar.text }}>
-                          {STATUS_LABELS[item.status] ?? item.status}
-                        </div>
-                      </div>
-                    </div>
+                  }} title={buildBarTooltip({ name: item.name, category: item.category, vendorName: item.vendor_name, statusLabel, memo: item.memo, conflicted: isConflict })}>
+                    <RowHeader
+                      name={item.name} nameColor="#1e3a5f"
+                      vendorName={item.vendor_name} category={item.category} palette={palette}
+                      chipLabel={statusLabel} chip={status} conflicted={isConflict}
+                    />
                   </td>
                   <BarCells
                     columns={columns} today={today} effDates={effDates}
                     barInfo={barInfo} isDragging={isDragging} isDraft={false}
-                    barColor={bar} isDashed={false}
-                    label={item.name} subLabel={item.vendor_name}
+                    palette={palette} delayed={item.status === 'delayed'}
+                    label={item.name} vendorName={item.vendor_name} memo={item.memo}
+                    tooltip={buildBarTooltip({
+                      name: item.name, category: item.category, vendorName: item.vendor_name, statusLabel,
+                      start: formatDates(effDates, 'start'), end: formatDates(effDates, 'end'), memo: item.memo, conflicted: isConflict,
+                    })}
                     conflicted={isConflict} itemId={item.id} originalDates={origDates}
                     didDragRef={didDragRef} startDragFn={startDrag}
                     onClickFn={() => onItemClick(item)}
@@ -543,26 +567,31 @@ export function ScheduleTimeline({
               const origDates  = makeDraftDates(item)
               const effDates   = getEffectiveDates(origDates, item._draft_id, dragState, options)
               const barInfo    = getBarInfo(effDates, columns)
+              const palette    = getCategoryPalette(item.category)
               const isConflict = liveConflictIds.has(item._draft_id)
               const isDragging = dragState?.itemId === item._draft_id && dragState.isDraft && dragState.didMove
 
               return (
-                <tr key={item._draft_id} style={{ borderBottom: '1px solid #F0F2F8', opacity: 0.9 }}>
+                <tr key={item._draft_id} style={{ borderBottom: '1px solid #EEF1F6' }}>
                   <td style={{ ...stickyTd, background: '#F0F9FF' }} onClick={() => {
                     if (didDragRef.current) { didDragRef.current = false; return }
                     onDraftClick?.(item)
-                  }} title={`[AI案] ${item.name}`}>
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: 12, fontWeight: 600, color: '#0369A1', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{item.name}</div>
-                      {item.vendor_name && <div style={{ fontSize: 11, color: '#64748B', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{item.vendor_name}</div>}
-                      <div style={{ display: 'inline-block', marginTop: 2, fontSize: 10, fontWeight: 600, padding: '1px 5px', borderRadius: 3, background: '#E0F2FE', color: '#0369A1' }}>AI案</div>
-                    </div>
+                  }} title={buildBarTooltip({ name: item.name, isDraft: true, category: item.category, vendorName: item.vendor_name, memo: item.memo, conflicted: isConflict })}>
+                    <RowHeader
+                      name={item.name} nameColor="#0369A1"
+                      vendorName={item.vendor_name} category={item.category} palette={palette}
+                      chipLabel="AI案" chip={DRAFT_CHIP} conflicted={isConflict}
+                    />
                   </td>
                   <BarCells
                     columns={columns} today={today} effDates={effDates}
                     barInfo={barInfo} isDragging={isDragging} isDraft={true}
-                    barColor={DRAFT_BAR} isDashed={true}
-                    label={item.name} subLabel={item.vendor_name}
+                    palette={palette} delayed={false}
+                    label={item.name} vendorName={item.vendor_name} memo={item.memo}
+                    tooltip={buildBarTooltip({
+                      name: item.name, isDraft: true, category: item.category, vendorName: item.vendor_name,
+                      start: formatDates(effDates, 'start'), end: formatDates(effDates, 'end'), memo: item.memo, conflicted: isConflict,
+                    })}
                     conflicted={isConflict} itemId={item._draft_id} originalDates={origDates}
                     didDragRef={didDragRef} startDragFn={startDrag}
                     onClickFn={() => onDraftClick?.(item)}
@@ -596,11 +625,95 @@ export function ScheduleTimeline({
   )
 }
 
+// ── 凡例 ───────────────────────────────────────────────────
+
+function CategoryLegend({ categories, hasDraft, hasDelayed }: {
+  categories: Array<string | null | undefined>
+  hasDraft:   boolean
+  hasDelayed: boolean
+}) {
+  const known = new Set<string>()
+  let hasOther = false
+  for (const c of categories) {
+    const n = normalizeCategory(c)
+    if (n) known.add(n)
+    else hasOther = true
+  }
+  const entries: Array<{ label: string; palette: BarPalette }> = [...known].map(k => ({ label: k, palette: getCategoryPalette(k) }))
+  if (hasOther) entries.push({ label: '未分類・その他', palette: DEFAULT_PALETTE })
+  if (entries.length === 0 && !hasDraft && !hasDelayed) return null
+
+  return (
+    <div aria-label="工種の色分け" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '4px 12px', margin: '0 0 10px', fontSize: 11, color: '#475569' }}>
+      {entries.map(({ label, palette }) => (
+        <span key={label} style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+          <span style={{ width: 14, height: 10, borderRadius: 3, background: palette.bg, border: `1px solid ${palette.border}`, boxShadow: `inset 3px 0 0 ${palette.accent}` }} />
+          {label}
+        </span>
+      ))}
+      {hasDraft && (
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+          <span style={{ width: 14, height: 10, borderRadius: 3, border: '1.5px dashed #64748B' }} />
+          点線＝AI工程案（未採用）
+        </span>
+      )}
+      {hasDelayed && (
+        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+          <span style={{ width: 14, height: 10, borderRadius: 3, border: `2px solid ${DELAYED_COLOR}` }} />
+          赤枠＝遅延
+        </span>
+      )}
+    </div>
+  )
+}
+
+// ── 左列（工程名・業者名・状態） ──────────────────────────────
+
+function RowHeader({ name, nameColor, vendorName, category, palette, chipLabel, chip, conflicted }: {
+  name:       string
+  nameColor:  string
+  vendorName: string | null | undefined
+  category:   string | null | undefined
+  palette:    BarPalette
+  chipLabel:  string
+  chip:       { bg: string; text: string }
+  conflicted: boolean
+}) {
+  const vendor = (vendorName ?? '').trim()
+  const cat    = (category ?? '').trim()
+  return (
+    <div style={{ display: 'flex', alignItems: 'stretch', gap: 7, minWidth: 0 }}>
+      {/* 工種の色（バーと同じ） */}
+      <span aria-hidden style={{ width: 4, flexShrink: 0, borderRadius: 2, background: palette.accent }} />
+      <div style={{ minWidth: 0, flex: 1 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
+          {conflicted && <span title="同じ業者の工程と日程が重なっています" style={{ color: '#D97706', fontSize: 12, flexShrink: 0 }}>⚠</span>}
+          <span style={{ fontSize: 13, fontWeight: 600, color: nameColor, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', lineHeight: 1.3 }}>{name}</span>
+        </div>
+        <div style={{
+          fontSize: 12, lineHeight: 1.35, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
+          color: vendor ? '#334155' : '#94A3B8', fontWeight: vendor ? 500 : 400,
+        }}>
+          {vendor || '業者未定'}
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 4, marginTop: 2, minWidth: 0 }}>
+          <span style={{ flexShrink: 0, fontSize: 10, fontWeight: 600, padding: '1px 5px', borderRadius: 4, background: chip.bg, color: chip.text, lineHeight: 1.4 }}>
+            {chipLabel}
+          </span>
+          {cat && (
+            <span style={{ fontSize: 10, color: '#64748B', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{cat}</span>
+          )}
+        </div>
+      </div>
+    </div>
+  )
+}
+
 // ── BarCells コンポーネント ────────────────────────────────────
 
 function BarCells({
   columns, today, effDates, barInfo, isDragging, isDraft,
-  barColor, isDashed, label, subLabel, conflicted, itemId, originalDates,
+  palette, delayed, label, vendorName, memo, tooltip, conflicted, itemId, originalDates,
   didDragRef, startDragFn, onClickFn,
 }: {
   columns:       TimelineColumn[]
@@ -609,10 +722,12 @@ function BarCells({
   barInfo:       BarInfo | null
   isDragging:    boolean
   isDraft:       boolean
-  barColor:      { bg: string; border: string; text: string }
-  isDashed:      boolean
+  palette:       BarPalette
+  delayed:       boolean
   label:         string
-  subLabel?:     string | null
+  vendorName:    string | null | undefined
+  memo:          string | null | undefined
+  tooltip:       string
   conflicted:    boolean
   itemId:        string
   originalDates: ItemDates
@@ -620,6 +735,14 @@ function BarCells({
   startDragFn:   (e: React.PointerEvent, id: string, isDraft: boolean, orig: ItemDates, type: DragType) => void
   onClickFn:     () => void
 }) {
+  const plan = barInfo ? planBarLabel(barInfo.totalWidthPx, vendorName, memo) : null
+  // 枠：AI 案は点線、遅延は赤の太線、それ以外は工種の色
+  const borderColor = delayed ? DELAYED_COLOR : palette.border
+  const bs          = isDraft ? '1.5px dashed' : delayed ? '2px solid' : '1px solid'
+  const barBg       = isDraft ? withAlpha(palette.bg, 0.6) : palette.bg
+  // 休業日の列では背景を薄くし、作業しない日であることを示す（バーは途切れさせない）
+  const barBgOff    = withAlpha(palette.bg, isDraft ? 0.35 : 0.5)
+
   return (
     <>
       {columns.map((col, colIdx) => {
@@ -635,21 +758,20 @@ function BarCells({
         const bgCell    = col.type === 'non-working' ? '#F3F4F6'
           : isToday   ? '#FFFBEB'
           : isWeekend ? '#F9FAFB' : undefined
-        const bs        = isDashed ? '1.5px dashed' : '1px solid'
         const colW      = col.type === 'slot' ? SLOT_WIDTH : NON_WORKING_WIDTH
 
-        // 角丸
+        // 角丸（表示期間の端で切れている側は角を付けない）
         const leftRound  = isStart && !barInfo?.hasLeftClip
         const rightRound = isEnd   && !barInfo?.hasRightClip
-        const radius = leftRound && rightRound ? '4px'
-          : leftRound  ? '4px 0 0 4px'
-          : rightRound ? '0 4px 4px 0' : '0'
+        const radius = leftRound && rightRound ? '6px'
+          : leftRound  ? '6px 0 0 6px'
+          : rightRound ? '0 6px 6px 0' : '0'
 
         return (
           <td
             key={colIdx}
             style={{
-              padding: 0, height: 44,
+              padding: 0, height: ROW_HEIGHT,
               width: colW,
               background: bgCell,
               borderLeft: (col.type === 'slot' && col.period === 'am') ? '1px solid #E8ECF6' : undefined,
@@ -666,27 +788,26 @@ function BarCells({
                   if (didDragRef.current) { didDragRef.current = false; return }
                   onClickFn()
                 } : undefined}
+                title={isDragging ? undefined : tooltip}
                 style={{
-                  position: 'absolute', top: 4, bottom: 4,
+                  position: 'absolute', top: BAR_INSET, bottom: BAR_INSET,
                   left:  isStart ? 2 : 0,
                   right: isEnd   ? 2 : 0,
-                  background: col.type === 'non-working'
-                    ? barColor.bg.replace(')', ', 0.7)').replace('rgb', 'rgba').replace('#', '')
-                    : barColor.bg,
-                  borderTop:    `${bs} ${barColor.border}`,
-                  borderBottom: `${bs} ${barColor.border}`,
-                  borderLeft:   isStart ? `${bs} ${barColor.border}` : undefined,
-                  borderRight:  isEnd   ? `${bs} ${barColor.border}` : undefined,
+                  background: col.type === 'non-working' ? barBgOff : barBg,
+                  borderTop:    `${bs} ${borderColor}`,
+                  borderBottom: `${bs} ${borderColor}`,
+                  borderLeft:   isStart ? `${bs} ${borderColor}` : undefined,
+                  borderRight:  isEnd   ? `${bs} ${borderColor}` : undefined,
                   borderRadius: radius,
                   cursor: isDragging ? 'grabbing' : (col.type === 'slot' ? 'grab' : 'default'),
-                  opacity: isDragging ? 0.75 : 1,
+                  opacity: isDragging ? 0.8 : 1,
                   boxShadow: isDragging ? '0 3px 10px rgba(0,0,0,0.15)' : undefined,
                   overflow: 'visible',
                   touchAction: 'none',
                   userSelect: 'none',
                 }}
               >
-                {/* 左リサイズハンドル */}
+                {/* 左リサイズハンドル（工種の色の帯を兼ねる） */}
                 {isActualStart && col.type === 'slot' && (
                   <div
                     onPointerDown={e => {
@@ -697,26 +818,49 @@ function BarCells({
                     title="開始をリサイズ"
                     style={{
                       position: 'absolute', left: 0, top: 0, bottom: 0, width: 7,
-                      cursor: 'ew-resize', borderRadius: '4px 0 0 4px',
-                      background: 'rgba(0,0,0,0.13)', zIndex: 1, touchAction: 'none',
+                      cursor: 'ew-resize', borderRadius: '5px 0 0 5px',
+                      background: withAlpha(palette.accent, isDraft ? 0.45 : 0.75), zIndex: 1, touchAction: 'none',
                     }}
                   />
                 )}
 
-                {/* バーラベル（最初のアクティブ列に表示） */}
-                {isStart && col.type === 'slot' && (
-                  <span style={{
-                    position: 'absolute', left: 10, top: 0, bottom: 0,
-                    display: 'flex', alignItems: 'center',
-                    fontSize: 10, fontWeight: 600, color: barColor.text,
-                    whiteSpace: 'nowrap', overflow: 'hidden',
-                    width: Math.max(barInfo!.totalWidthPx - 10, 0),
-                    pointerEvents: 'none', zIndex: 1,
+                {/* バーの文字（最初に見えている列に置き、バーの幅で切る。クリック・ドラッグは下のバーが受ける） */}
+                {isStart && plan && (
+                  <div style={{
+                    position: 'absolute', left: BAR_LABEL_PADDING_LEFT - 2, top: 0, bottom: 0,
+                    width: plan.widthPx,
+                    display: 'flex', flexDirection: 'column', justifyContent: 'center',
+                    overflow: 'hidden', pointerEvents: 'none', zIndex: 1,
+                    color: palette.text, lineHeight: 1.3,
                   }}>
-                    {isDraft ? '✨ ' : ''}{label}
-                    {subLabel && <span style={{ opacity: 0.65, marginLeft: 4, fontWeight: 400 }}>{subLabel}</span>}
-                    {conflicted && <span style={{ marginLeft: 4 }}>⚠</span>}
-                  </span>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 3, minWidth: 0, whiteSpace: 'nowrap' }}>
+                      {barInfo!.hasLeftClip && <span aria-hidden style={{ flexShrink: 0, fontSize: 10, opacity: 0.6 }}>◀</span>}
+                      {conflicted && <span style={{ flexShrink: 0, fontSize: 11, color: '#B45309' }}>⚠</span>}
+                      {plan.showName && (
+                        <span style={{ fontSize: 12, fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis', minWidth: 0 }}>
+                          {isDraft ? '✨ ' : ''}{label}
+                        </span>
+                      )}
+                      {delayed && plan.widthPx >= 70 && (
+                        <span style={{ flexShrink: 0, fontSize: 10, fontWeight: 700, color: '#FFF', background: DELAYED_COLOR, borderRadius: 3, padding: '0 4px', lineHeight: 1.5 }}>遅延</span>
+                      )}
+                    </div>
+                    {(plan.showVendor || plan.showMemo) && (
+                      <div style={{ fontSize: 11, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', minWidth: 0 }}>
+                        {plan.showVendor && <span style={{ fontWeight: 600 }}>{(vendorName ?? '').trim()}</span>}
+                        {plan.showVendor && plan.showMemo && <span style={{ opacity: 0.45 }}>{'　'}</span>}
+                        {plan.showMemo && <span style={{ fontWeight: 400, opacity: 0.85 }}>{plan.memo}</span>}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* 表示期間の右端で切れている */}
+                {isEnd && barInfo!.hasRightClip && (
+                  <span aria-hidden style={{
+                    position: 'absolute', right: 2, top: 0, bottom: 0, display: 'flex', alignItems: 'center',
+                    fontSize: 10, color: palette.text, opacity: 0.6, pointerEvents: 'none', zIndex: 1,
+                  }}>▶</span>
                 )}
 
                 {/* 右リサイズハンドル */}
@@ -730,8 +874,8 @@ function BarCells({
                     title="終了をリサイズ"
                     style={{
                       position: 'absolute', right: 0, top: 0, bottom: 0, width: 7,
-                      cursor: 'ew-resize', borderRadius: '0 4px 4px 0',
-                      background: 'rgba(0,0,0,0.13)', zIndex: 1, touchAction: 'none',
+                      cursor: 'ew-resize', borderRadius: '0 5px 5px 0',
+                      background: withAlpha(palette.accent, isDraft ? 0.3 : 0.45), zIndex: 1, touchAction: 'none',
                     }}
                   />
                 )}
@@ -761,7 +905,7 @@ const stickyTd: React.CSSProperties = {
   position: 'sticky', left: 0, zIndex: 2,
   width: LEFT_WIDTH, background: '#FFF',
   borderRight: '2px solid #E8ECF6',
-  padding: '8px 10px', cursor: 'pointer', verticalAlign: 'middle',
+  padding: '6px 10px 6px 8px', cursor: 'pointer', verticalAlign: 'middle',
 }
 const dateHeaderStyle: React.CSSProperties = {
   textAlign: 'center', padding: '5px 2px',
