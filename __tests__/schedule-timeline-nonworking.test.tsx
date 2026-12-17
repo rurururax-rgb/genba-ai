@@ -276,7 +276,7 @@ describe('ドラッグ中にスクロールしても、離した位置の日付�
     const edgeX = VIEW_WIDTH - 10       // 右端の自動スクロール領域
     fire(segs(rowOf('架空の日曜1日'))[0], 'pointerdown', offX('2026-12-20'))
     fire(window, 'pointermove', edgeX)
-    await act(async () => { await new Promise(r => setTimeout(r, 250)) })
+    await act(async () => { await new Promise(r => setTimeout(r, 100)) })
     expect(scroller().scrollLeft).toBeGreaterThan(0)
     // ドラッグ中のツールチップ（プレビュー）の日付
     const tip = Array.from(container.querySelectorAll('div')).find(el => el.style.position === 'fixed' && el.textContent!.startsWith('移動:'))
