@@ -608,7 +608,12 @@ export type NonWorkingInfo = {
   endOff:        boolean
   /** すべて休業日（稼働スロットが 0） */
   allOff:        boolean
+  /** 工程が長すぎて数えていない（MAX_NONWORKING_SPAN_SLOTS 超）。workingSlots は信用できない */
+  exceeded:      boolean
 }
+
+/** 休業日にかかる工程の計算で数えるスロット数の上限（1000 日分）。超える工程は移動・リサイズの結果を保証しない */
+export const MAX_NONWORKING_SPAN_SLOTS = 2000
 
 /** 工程が休業日にどうかかっているか。日付が無い・開始 > 終了なら null */
 export function getNonWorkingInfo(dates: ItemDates, options: ScheduleCalendarOptions): NonWorkingInfo | null {
@@ -616,19 +621,20 @@ export function getNonWorkingInfo(dates: ItemDates, options: ScheduleCalendarOpt
   const startAbs = datePeriodToAbsSlot(dates.start_date, dates.start_period, dates.start_date)
   const endAbs   = datePeriodToAbsSlot(dates.end_date,   dates.end_period,   dates.start_date)
   if (endAbs < startAbs) return null
+  const calendarSlots = endAbs - startAbs + 1
+  const startOff = !isWorkingDay(dates.start_date, options)
+  const endOff   = !isWorkingDay(dates.end_date, options)
+  // 上限を超える工程は途中までしか数えられないので、数えずに「保証できない」とする（途中までの数で工期を決めない）
+  if (calendarSlots > MAX_NONWORKING_SPAN_SLOTS) {
+    return { workingSlots: 0, calendarSlots, startOff, endOff, allOff: false, exceeded: true }
+  }
   let working = 0
   let cursor: SlotInfo = { date: dates.start_date, period: dates.start_period }
-  for (let i = startAbs; i <= endAbs && i - startAbs < 2000; i++) {
+  for (let i = 0; i < calendarSlots; i++) {
     if (isWorkingSlot(cursor, options)) working++
     cursor = advanceOneSlot(cursor)
   }
-  return {
-    workingSlots:  working,
-    calendarSlots: endAbs - startAbs + 1,
-    startOff:      !isWorkingDay(dates.start_date, options),
-    endOff:        !isWorkingDay(dates.end_date, options),
-    allOff:        working === 0,
-  }
+  return { workingSlots: working, calendarSlots, startOff, endOff, allOff: working === 0, exceeded: false }
 }
 
 /** 開始または終了が休業日にある工程か（ドラッグで専用の計算を使う工程） */
@@ -647,8 +653,10 @@ export function moveItemTouchingNonWorking(
   options:      ScheduleCalendarOptions,
 ): ItemDates {
   const info = getNonWorkingInfo(item, options)
-  if (!info || info.workingSlots === 0 || workingDelta === 0) return item
+  if (!info || info.exceeded || info.workingSlots === 0 || workingDelta === 0) return item
   const anchor   = nextWorkingSlot({ date: item.start_date, period: item.start_period }, options)
+  // 探索の上限で止まった（基準の稼働スロットが見つからない）なら動かさない
+  if (!isWorkingSlot(anchor, options)) return item
   const newStart = advanceWorkingSlots(anchor, workingDelta, options)
   const newEnd   = advanceWorkingSlots(newStart, info.workingSlots - 1, options)
   return {
@@ -669,8 +677,9 @@ export function placeNonWorkingItemOn(
   options:    ScheduleCalendarOptions,
 ): ItemDates {
   const info = getNonWorkingInfo(item, options)
-  if (!info) return item
+  if (!info || info.exceeded) return item
   const newStart = nextWorkingSlot({ date: targetDate, period: item.start_period }, options)
+  if (!isWorkingSlot(newStart, options)) return item
   const newEnd   = advanceWorkingSlots(newStart, info.calendarSlots - 1, options)
   return {
     start_date: newStart.date, start_period: newStart.period,
@@ -694,4 +703,42 @@ export function anchorForResize(
   }
   const e = previousWorkingSlot({ date: item.end_date, period: item.end_period }, options)
   return { ...item, end_date: e.date, end_period: e.period }
+}
+
+/** 休業日にかかる工程のドラッグの種類 */
+export type NonWorkingDragKind = 'place' | 'move' | 'resize-start' | 'resize-end'
+
+/**
+ * 休業日にかかる工程のドラッグ結果が、保存してよい日程かを確かめる。
+ * nextWorkingSlot / previousWorkingSlot には探索の上限（56 スロット）があり、長い休業が続くと休業日のスロットを返す。
+ * 上限で止まった結果や数えきれない長期工程の結果は保存しない（false）。
+ * - 開始 ≤ 終了、数えられる長さであること
+ * - place（休業日だけの工程を置く）: 開始・終了が稼働日、開始の AM/PM が元のまま、稼働スロット数 = 元のカレンダー上のスロット数
+ * - move（開始・終了が休業日の工程を動かす）: 開始・終了が稼働日、稼働スロット数が元と同じ
+ * - resize-start / resize-end: 動かした端が稼働日、動かしていない端が元のまま、稼働スロットが 1 以上
+ */
+export function isValidNonWorkingDragResult(
+  orig:    ItemDates,
+  result:  ItemDates,
+  kind:    NonWorkingDragKind,
+  options: ScheduleCalendarOptions,
+): boolean {
+  const before = getNonWorkingInfo(orig, options)
+  const after  = getNonWorkingInfo(result, options)
+  if (!before || !after || before.exceeded || after.exceeded) return false
+  switch (kind) {
+    case 'place':
+      return !after.startOff && !after.endOff
+        && result.start_period === orig.start_period
+        && after.workingSlots === before.calendarSlots
+    case 'move':
+      return before.workingSlots > 0 && !after.startOff && !after.endOff
+        && after.workingSlots === before.workingSlots
+    case 'resize-start':
+      return !after.startOff && after.workingSlots >= 1
+        && result.end_date === orig.end_date && result.end_period === orig.end_period
+    case 'resize-end':
+      return !after.endOff && after.workingSlots >= 1
+        && result.start_date === orig.start_date && result.start_period === orig.start_period
+  }
 }

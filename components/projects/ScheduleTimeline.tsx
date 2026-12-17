@@ -12,6 +12,7 @@ import {
   buildColumnLayout, pointerXToSlot,
   DEFAULT_CALENDAR,
   getNonWorkingInfo, touchesNonWorking, moveItemTouchingNonWorking, placeNonWorkingItemOn, anchorForResize,
+  isValidNonWorkingDragResult, isWorkingDay,
   type NonWorkingInfo,
   type ItemDates, type TimelineColumn, type ScheduleCalendarOptions,
   type ColumnLayout,
@@ -118,20 +119,49 @@ function formatDates(d: ItemDates, which: 'start' | 'end'): string | null {
 
 // delta = working slot ordinal difference (non-working days excluded).
 // Uses advanceWorkingSlots internally, so crossing weekends/holidays is correct.
-function applyDrag(orig: ItemDates, ds: DragState, options: ScheduleCalendarOptions): ItemDates {
+/**
+ * 休業日にかかる工程（ds.nonWorking あり）のドラッグ結果。
+ * 結果が保存してよい日程か（isValidNonWorkingDragResult）も返す。ok: false の結果は表示にも保存にも使わない
+ */
+function computeNonWorkingDrag(orig: ItemDates, ds: DragState, options: ScheduleCalendarOptions): { dates: ItemDates; ok: boolean } | null {
+  const nw = ds.nonWorking
+  if (!nw) return null
+  // 長すぎて数えられない工程は、どの操作も結果を保証できない
+  if (nw.exceeded) return ds.didMove ? { dates: orig, ok: false } : { dates: orig, ok: true }
   // 休業日だけの工程：ポインターの下の稼働日へ置く（AM/PM と工期を保つ）。リサイズはできない
-  if (ds.nonWorking?.allOff) {
-    return ds.type === 'move' && ds.targetDate ? placeNonWorkingItemOn(orig, ds.targetDate, options) : orig
+  if (nw.allOff) {
+    if (ds.type !== 'move' || !ds.targetDate) return { dates: orig, ok: true }
+    const dates = placeNonWorkingItemOn(orig, ds.targetDate, options)
+    return { dates, ok: isValidNonWorkingDragResult(orig, dates, 'place', options) }
   }
-  if (ds.currentDeltaSlots === 0) return orig
+  if (ds.currentDeltaSlots === 0) return { dates: orig, ok: true }
   // 開始・終了が休業日の工程：最初（最後）の稼働スロットを基準にする
-  if (touchesNonWorking(ds.nonWorking)) {
-    switch (ds.type) {
-      case 'move':         return moveItemTouchingNonWorking(orig, ds.currentDeltaSlots, options)
-      case 'resize-start': return resizeItemStartByWorking(anchorForResize(orig, 'start', options), ds.currentDeltaSlots, options)
-      case 'resize-end':   return resizeItemEndByWorking(anchorForResize(orig, 'end', options), ds.currentDeltaSlots, options)
+  let dates: ItemDates
+  switch (ds.type) {
+    case 'move':
+      dates = moveItemTouchingNonWorking(orig, ds.currentDeltaSlots, options)
+      return { dates, ok: isValidNonWorkingDragResult(orig, dates, 'move', options) }
+    case 'resize-start': {
+      const a = anchorForResize(orig, 'start', options)
+      // 基準の稼働スロットが探索の上限で見つからない → 保証できない
+      if (!isWorkingDay(a.start_date, options)) return { dates: orig, ok: false }
+      dates = snapResizeStartToWorking(resizeItemStartByWorking(a, ds.currentDeltaSlots, options), options)
+      return { dates, ok: isValidNonWorkingDragResult(orig, dates, 'resize-start', options) }
+    }
+    case 'resize-end': {
+      const a = anchorForResize(orig, 'end', options)
+      if (!isWorkingDay(a.end_date, options)) return { dates: orig, ok: false }
+      dates = snapResizeEndToWorking(resizeItemEndByWorking(a, ds.currentDeltaSlots, options), options)
+      return { dates, ok: isValidNonWorkingDragResult(orig, dates, 'resize-end', options) }
     }
   }
+}
+
+function applyDrag(orig: ItemDates, ds: DragState, options: ScheduleCalendarOptions): ItemDates {
+  // 休業日にかかる工程：保証できない結果は表示しない（元の位置のまま）
+  const nw = computeNonWorkingDrag(orig, ds, options)
+  if (nw) return nw.ok ? nw.dates : orig
+  if (ds.currentDeltaSlots === 0) return orig
   switch (ds.type) {
     case 'move':         return shiftItemByWorkingSlots(orig, ds.currentDeltaSlots, options)
     case 'resize-start': return resizeItemStartByWorking(orig, ds.currentDeltaSlots, options)
@@ -146,9 +176,9 @@ function snapDates(
   options:   ScheduleCalendarOptions,
 ): ItemDates {
   const type = ds.type
-  // 休業日にかかる工程の移動は、applyDrag の結果がすでに稼働スロット上（工期を保った値）。
+  // 休業日にかかる工程は、applyDrag（computeNonWorkingDrag）の結果がすでに確定値。
   // snapMoveToWorking は稼働スロット 0 の工程を 1 スロットとして扱うため使わない
-  if (type === 'move' && (ds.nonWorking?.allOff || touchesNonWorking(ds.nonWorking))) return newDates
+  if (ds.nonWorking) return newDates
   switch (type) {
     case 'move':         return snapMoveToWorking(origDates, newDates, options)
     case 'resize-end':   return snapResizeEndToWorking(newDates, options)
@@ -174,6 +204,27 @@ function nonWorkingNote(info: NonWorkingInfo | null): string | null {
 function sameDates(a: ItemDates, b: ItemDates): boolean {
   return a.start_date === b.start_date && a.start_period === b.start_period
     && a.end_date === b.end_date && a.end_period === b.end_period
+}
+
+/**
+ * いまのポインター位置・スクロール位置から、移動量（稼働スロット数）と休業日だけの工程の移動先を求める。
+ * pointermove・自動スクロールの各フレーム・pointerup のすべてでこれを使い、表示と保存する移動先をそろえる。
+ * 休業日だけの工程の移動先は、ポインターがタイムラインの見えている範囲（固定の左列より右・コンテナの内側）の
+ * 稼働日の列の上にあるときだけ。それ以外（休業日の列・左列・範囲外）は null（保存しない）
+ */
+function readPointer(ds: DragState, clientX: number, el: HTMLElement, layout: ColumnLayout[]): { delta: number; targetDate: string | null } {
+  const rect      = el.getBoundingClientRect()
+  const relX      = clientX - rect.left
+  const timelineX = (relX - LEFT_WIDTH) + el.scrollLeft
+  let delta = 0
+  const cur = pointerXToSlot(timelineX, layout)
+  if (cur && ds.startWorkingSlotIndex !== null) delta = cur.workingSlotIndex - ds.startWorkingSlotIndex
+  let targetDate: string | null = null
+  if (ds.nonWorking?.allOff) {
+    const inView = relX >= LEFT_WIDTH && relX < el.clientLeft + el.clientWidth
+    targetDate = inView ? workingDateAt(timelineX, layout) : null
+  }
+  return { delta, targetDate }
 }
 
 /** タイムライン座標の下にある稼働日（休業日の列・範囲外なら null） */
@@ -258,6 +309,9 @@ export function ScheduleTimeline({
 
   const [numDays, setNumDays]     = useState(INIT_NUM_DAYS)
   const [dragState, setDragState] = useState<DragState | null>(null)
+  // 休業日にかかる工程の移動先を計算できなかったときの案内（保存はしない）
+  const [dragNotice, setDragNotice] = useState<string | null>(null)
+  const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const containerRef    = useRef<HTMLDivElement>(null)
   const dragRef         = useRef<DragState | null>(null)
   const didDragRef      = useRef(false)
@@ -272,6 +326,8 @@ export function ScheduleTimeline({
   useEffect(() => { optionsRef.current    = options    }, [options])
   useEffect(() => { onItemDragCompleteRef.current  = onItemDragComplete  }, [onItemDragComplete])
   useEffect(() => { onDraftDragCompleteRef.current = onDraftDragComplete }, [onDraftDragComplete])
+
+  useEffect(() => () => { if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current) }, [])
 
   const columns = useMemo(
     () => getTimelineColumns(viewStart, numDays, options),
@@ -297,6 +353,20 @@ export function ScheduleTimeline({
     return () => obs.disconnect()
   }, [])
 
+  // ── ポインター位置 → 移動量・移動先（ds を更新し、変わったら true） ──
+  const syncPointer = useCallback((ds: DragState, clientX: number, clientY: number): boolean => {
+    const el = containerRef.current
+    const { delta, targetDate } = el ? readPointer(ds, clientX, el, colLayoutRef.current) : { delta: 0, targetDate: null }
+    const didMove = Math.abs(clientX - ds.startPointerX) >= 4
+    const changed = delta !== ds.currentDeltaSlots || didMove !== ds.didMove || targetDate !== ds.targetDate
+    ds.targetDate        = targetDate
+    ds.currentDeltaSlots = delta
+    ds.didMove           = didMove
+    ds.currentPointerX   = clientX
+    ds.currentPointerY   = clientY
+    return changed
+  }, [])
+
   // ── 自動スクロール（drag中） ────────────────────────────────
   const stopAutoPan = useCallback(() => {
     cancelAnimationFrame(rafRef.current)
@@ -310,6 +380,7 @@ export function ScheduleTimeline({
       const rect     = el.getBoundingClientRect()
       const relLeft  = ds.currentPointerX - rect.left - LEFT_WIDTH
       const relRight = rect.right - ds.currentPointerX
+      const before = el.scrollLeft
       if (relLeft > 0 && relLeft < AUTO_PAN_ZONE) {
         el.scrollLeft -= AUTO_PAN_SPEE * (1 - relLeft / AUTO_PAN_ZONE)
       } else if (relRight < AUTO_PAN_ZONE) {
@@ -319,50 +390,29 @@ export function ScheduleTimeline({
           setNumDays(n => n + 30)
         }
       }
+      // マウスを止めたままでも、スクロールでポインターの下の日付は変わる → 移動量・移動先とプレビューを更新する
+      if (el.scrollLeft !== before && syncPointer(ds, ds.currentPointerX, ds.currentPointerY)) setDragState({ ...ds })
       rafRef.current = requestAnimationFrame(pan)
     }
     rafRef.current = requestAnimationFrame(pan)
-  }, [])
+  }, [syncPointer])
 
   // ── Window ポインターハンドラ ─────────────────────────────────
   useEffect(() => {
     const onPointerMove = (e: PointerEvent) => {
       const ds = dragRef.current
       if (!ds) return
-
-      // ── 正しい deltaSlots の計算 ──────────────────────────────
-      // 旧: Math.round((clientX - startClientX) / SLOT_WIDTH)
-      //   → scrollLeft 未考慮・12px 休業日列を跨ぐとズレる
-      // 新: タイムライン絶対座標でスロットを特定し calender slot delta を求める
-      //   → scroll 前後・休業日列横断・auto-pan すべてで正確
-      const el = containerRef.current
-      let deltaSlots = 0
-      let targetDate: string | null = null
-      if (el) {
-        const rect      = el.getBoundingClientRect()
-        const timelineX = (e.clientX - rect.left - LEFT_WIDTH) + el.scrollLeft
-        const curSlot   = pointerXToSlot(timelineX, colLayoutRef.current)
-        if (curSlot && ds.startWorkingSlotIndex !== null) {
-          deltaSlots = curSlot.workingSlotIndex - ds.startWorkingSlotIndex
-        }
-        // 休業日だけの工程は、ポインターが稼働日の列の上にあるときだけ移動先とする（休業日の列の上で離しても動かさない）
-        if (ds.nonWorking?.allOff) targetDate = workingDateAt(timelineX, colLayoutRef.current)
-      }
-
-      const didMove = Math.abs(e.clientX - ds.startPointerX) >= 4
-      const changed = deltaSlots !== ds.currentDeltaSlots || didMove !== ds.didMove || targetDate !== ds.targetDate
-      ds.targetDate        = targetDate
-      ds.currentDeltaSlots = deltaSlots
-      ds.didMove           = didMove
-      ds.currentPointerX   = e.clientX
-      ds.currentPointerY   = e.clientY
-      if (changed) setDragState({ ...ds })
+      // タイムライン絶対座標でスロットを特定し、working slot の差を移動量とする
+      // （scroll 前後・休業日列横断・auto-pan すべてで正確。readPointer を参照）
+      if (syncPointer(ds, e.clientX, e.clientY)) setDragState({ ...ds })
     }
 
-    const onPointerUp = () => {
+    const onPointerUp = (e: PointerEvent) => {
       const ds = dragRef.current
       if (!ds) return
       stopAutoPan()
+      // 離した瞬間のポインター位置・スクロール位置で移動先を確かめ直す（最後の pointermove 以降の自動スクロールも反映）
+      syncPointer(ds, e.clientX, e.clientY)
       dragRef.current = null
       setDragState(null)
       document.body.style.userSelect = ''
@@ -372,6 +422,15 @@ export function ScheduleTimeline({
 
       didDragRef.current = true
       setTimeout(() => { didDragRef.current = false }, 100)
+
+      // 休業日にかかる工程：計算結果を保証できない（探索の上限・長すぎる工程など）ときは保存せず、元の工程のまま
+      const nw = computeNonWorkingDrag(ds.originalDates, ds, optionsRef.current)
+      if (nw && !nw.ok) {
+        if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current)
+        setDragNotice('移動先の日程を計算できなかったため、移動しませんでした（長い休業期間・期間の長い工程）。編集画面で日付を指定してください。')
+        noticeTimerRef.current = setTimeout(() => setDragNotice(null), 6000)
+        return
+      }
 
       const rawDates     = applyDrag(ds.originalDates, ds, optionsRef.current)
       const snappedDates = snapDates(rawDates, ds, ds.originalDates, optionsRef.current)
@@ -391,7 +450,7 @@ export function ScheduleTimeline({
       window.removeEventListener('pointermove', onPointerMove)
       window.removeEventListener('pointerup',   onPointerUp)
     }
-  }, [stopAutoPan])
+  }, [stopAutoPan, syncPointer])
 
   const startDrag = useCallback((
     e: React.PointerEvent,
@@ -497,6 +556,9 @@ export function ScheduleTimeline({
         <span style={{ fontSize: 11, color: '#94A3B8', marginLeft: 4 }}>
           バーをドラッグして移動・両端で長さ変更
         </span>
+        {dragNotice && (
+          <span role="alert" style={{ fontSize: 12, fontWeight: 600, color: '#B45309' }}>⚠ {dragNotice}</span>
+        )}
       </div>
 
       {/* 凡例（表示中の工程にある工種だけ） */}

@@ -57,7 +57,10 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-function render() {
+/** タイムラインの見える幅（jsdom は 0 を返すので、スクロール領域に幅と位置を与える） */
+const VIEW_WIDTH = 1400
+
+function render(props: Partial<React.ComponentProps<typeof ScheduleTimeline>> = {}) {
   const onItemClick = vi.fn()
   const onDraftClick = vi.fn()
   const onItemDragComplete = vi.fn(async () => {})
@@ -68,11 +71,16 @@ function render() {
         items={ITEMS} conflictedIds={new Set()} calendarOptions={OPTIONS} onItemClick={onItemClick}
         draftItems={DRAFTS} onDraftClick={onDraftClick}
         onItemDragComplete={onItemDragComplete} onDraftDragComplete={onDraftDragComplete}
+        {...props}
       />,
     )
   })
+  const sc = scroller()
+  Object.defineProperty(sc, 'clientWidth', { configurable: true, get: () => VIEW_WIDTH })
+  sc.getBoundingClientRect = () => ({ left: 0, top: 0, right: VIEW_WIDTH, bottom: 400, width: VIEW_WIDTH, height: 400, x: 0, y: 0, toJSON() {} }) as DOMRect
   return { onItemClick, onDraftClick, onItemDragComplete, onDraftDragComplete }
 }
+const scroller = () => container.querySelector('table')!.parentElement as HTMLDivElement
 
 const rowOf = (name: string) => Array.from(container.querySelectorAll('tbody tr')).find(r => r.querySelector('td')!.textContent!.includes(name)) as HTMLTableRowElement
 const segs = (row: HTMLElement) => Array.from(row.querySelectorAll('td > div[title]')) as HTMLDivElement[]
@@ -139,9 +147,8 @@ describe('休業日だけの工程', () => {
 
   it('横スクロールした後でも移動先が正しい', () => {
     const { onItemDragComplete } = render()
-    const scroller = container.querySelector('table')!.parentElement as HTMLDivElement
-    scroller.scrollLeft = 120
-    expect(scroller.scrollLeft).toBe(120)
+    scroller().scrollLeft = 120
+    expect(scroller().scrollLeft).toBe(120)
     drag(segs(rowOf('架空の日曜1日'))[0], offX('2026-12-20') - 120, slotX('2026-12-24', 'am') - 120)
     expect(onItemDragComplete).toHaveBeenCalledWith('sun1', { start_date: '2026-12-24', start_period: 'am', end_date: '2026-12-24', end_period: 'pm' })
   })
@@ -219,5 +226,135 @@ describe('通常の工程（従来どおり）', () => {
     const handle = rowOf('架空の通常工程').querySelector('div[title="終了をリサイズ"]')!
     drag(handle, slotX('2026-12-16', 'pm'), slotX('2026-12-21', 'am'))
     expect(onItemDragComplete).toHaveBeenCalledWith('normal', { start_date: '2026-12-16', start_period: 'am', end_date: '2026-12-21', end_period: 'am' })
+  })
+})
+
+// ── ドラッグ中の自動スクロール・範囲外へのドロップ ─────────────────────
+/** タイムライン座標 x（スクロール込み）にある列 */
+const colAt = (timelineX: number) => layout.find(c => timelineX >= c.xStart && timelineX < c.xEnd)!
+
+describe('ドラッグ中にスクロールしても、離した位置の日付で保存する', () => {
+  it('休業日だけの工程：マウスを止めたままスクロールしてから離す → スクロール後のポインターの下の日付', () => {
+    const { onItemDragComplete } = render()
+    const x = slotX('2026-12-22', 'am')
+    fire(segs(rowOf('架空の日曜1日'))[0], 'pointerdown', offX('2026-12-20'))
+    fire(window, 'pointermove', x)
+    // 自動スクロール相当（pointermove なし）：ポインターの下が 12/29 AM になるだけスクロール
+    const want = layout.find(c => c.type === 'slot' && c.date === '2026-12-29' && c.period === 'am')!
+    const scroll = want.xStart + 5 - (x - LEFT_WIDTH)
+    scroller().scrollLeft = scroll
+    fire(window, 'pointerup', x)
+    const target = colAt(x - LEFT_WIDTH + scroll)
+    expect(target.type).toBe('slot')
+    expect(onItemDragComplete).toHaveBeenCalledWith('sun1', { start_date: target.date, start_period: 'am', end_date: target.date, end_period: 'pm' })
+    expect(target.date).not.toBe('2026-12-22')
+  })
+
+  it('通常の工程：マウスを止めたままスクロールしてから離す → スクロール後の位置で移動量を数える', () => {
+    const { onItemDragComplete } = render()
+    const x0 = slotX('2026-12-16', 'am')
+    const x1 = slotX('2026-12-17', 'am')
+    fire(segs(rowOf('架空の通常工程'))[0], 'pointerdown', x0)
+    fire(window, 'pointermove', x1)
+    scroller().scrollLeft = 124            // 12/18 AM〜12/19 PM（4 スロット）+ 日曜（12px）+ 12/21 AM… の分
+    fire(window, 'pointerup', x1)
+    const to = colAt(x1 - LEFT_WIDTH + 124)
+    expect(to.type).toBe('slot')
+    const startIdx = colAt(x0 - LEFT_WIDTH).workingSlotIndex!
+    const delta = to.workingSlotIndex! - startIdx
+    expect(delta).toBeGreaterThan(2)
+    expect(onItemDragComplete).toHaveBeenCalledTimes(1)
+    const [, dates] = onItemDragComplete.mock.calls[0] as unknown as [string, { start_date: string; start_period: string }]
+    expect({ d: dates.start_date, p: dates.start_period }).toEqual({ d: to.date, p: (to as { period: string }).period })
+  })
+
+  it('自動スクロール（requestAnimationFrame）中のプレビューと保存する日付が一致する', async () => {
+    const { onItemDragComplete } = render()
+    const edgeX = VIEW_WIDTH - 10       // 右端の自動スクロール領域
+    fire(segs(rowOf('架空の日曜1日'))[0], 'pointerdown', offX('2026-12-20'))
+    fire(window, 'pointermove', edgeX)
+    await act(async () => { await new Promise(r => setTimeout(r, 250)) })
+    expect(scroller().scrollLeft).toBeGreaterThan(0)
+    // ドラッグ中のツールチップ（プレビュー）の日付
+    const tip = Array.from(container.querySelectorAll('div')).find(el => el.style.position === 'fixed' && el.textContent!.startsWith('移動:'))
+    expect(tip).toBeTruthy()
+    const preview = tip!.textContent!
+    fire(window, 'pointerup', edgeX)
+    expect(onItemDragComplete).toHaveBeenCalledTimes(1)
+    const [, dates] = onItemDragComplete.mock.calls[0] as unknown as [string, { start_date: string; end_date: string }]
+    const fmt = (s: string) => s.slice(5).replace('-', '/')
+    expect(preview).toContain(`${fmt(dates.start_date)} AM 〜 ${fmt(dates.end_date)} PM`)
+  })
+})
+
+describe('休業日だけの工程を、移動先にならない場所で離したら保存しない', () => {
+  it('固定の左列の上（横スクロール中でも、その下に隠れた日付を移動先にしない）', () => {
+    const { onItemDragComplete } = render()
+    scroller().scrollLeft = 300
+    fire(segs(rowOf('架空の日曜1日'))[0], 'pointerdown', offX('2026-12-20') - 300)
+    fire(window, 'pointermove', 100)
+    fire(window, 'pointerup', 100)
+    // 左列の下には稼働日の列がある（誤認しやすい位置）
+    expect(colAt(100 - LEFT_WIDTH + 300).type).toBe('slot')
+    expect(onItemDragComplete).not.toHaveBeenCalled()
+  })
+
+  it('タイムラインの右の外', () => {
+    const { onItemDragComplete } = render()
+    drag(segs(rowOf('架空の日曜1日'))[0], offX('2026-12-20'), VIEW_WIDTH + 50)
+    expect(onItemDragComplete).not.toHaveBeenCalled()
+  })
+
+  it('休業日の列の上で、自動スクロールで止まった場合も保存しない', () => {
+    const { onItemDragComplete } = render()
+    const x = slotX('2026-12-22', 'am')
+    fire(segs(rowOf('架空の日曜1日'))[0], 'pointerdown', offX('2026-12-20'))
+    fire(window, 'pointermove', x)
+    // スクロール後、ポインターの下が日曜（12/27）の列になるようにする
+    const sunday = layout.find(c => c.type === 'non-working' && c.date === '2026-12-27')!
+    const scroll = sunday.xStart + 6 - (x - LEFT_WIDTH)
+    scroller().scrollLeft = scroll
+    expect(colAt(x - LEFT_WIDTH + scroll).type).toBe('non-working')
+    fire(window, 'pointerup', x)
+    expect(onItemDragComplete).not.toHaveBeenCalled()
+  })
+})
+
+describe('計算できない移動は保存せず、案内を出す', () => {
+  const range = (from: string, days: number) => Array.from({ length: days }, (_, i) => {
+    const d = new Date(from + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() + i); return d.toISOString().slice(0, 10)
+  })
+
+  it('28 日を超える連続休業をまたぐ配置', () => {
+    // 12/23 から 40 日間休業。休業の中の 3 日工程を、直前の 12/22 へ置く → 残りは休業明けまで探す必要があり、上限で止まる
+    const opts: ScheduleCalendarOptions = { nonWorkingWeekdays: [0], nonWorkingDates: range('2026-12-23', 40) }
+    const item = mk('long', '架空の長期休業中', { start_date: '2027-01-05', end_date: '2027-01-07' })
+    const { onItemDragComplete } = render({ items: [ITEMS[0], item], draftItems: [], calendarOptions: opts })
+    const lay = buildColumnLayout(getTimelineColumns('2026-12-13', 60, opts))
+    const c = lay.find(l => l.type === 'non-working' && l.date === '2027-01-05')!
+    const t = lay.find(l => l.type === 'slot' && l.date === '2026-12-22' && l.period === 'am')!
+    scroller().scrollLeft = 0
+    drag(segs(rowOf('架空の長期休業中'))[0], LEFT_WIDTH + c.xStart + 6, LEFT_WIDTH + t.xStart + 5)
+    expect(onItemDragComplete).not.toHaveBeenCalled()
+    expect(container.querySelector('[role="alert"]')!.textContent).toContain('移動しませんでした')
+  })
+
+  it('稼働日が存在しない設定', () => {
+    const none: ScheduleCalendarOptions = { nonWorkingWeekdays: [0, 1, 2, 3, 4, 5, 6], nonWorkingDates: [] }
+    const { onItemDragComplete } = render({ calendarOptions: none, draftItems: [] })
+    const lay = buildColumnLayout(getTimelineColumns('2026-12-13', 60, none))
+    expect(lay.every(c => c.type === 'non-working')).toBe(true)
+    const c = lay.find(l => l.date === '2026-12-20')!
+    drag(segs(rowOf('架空の日曜1日'))[0], LEFT_WIDTH + c.xStart + 6, LEFT_WIDTH + c.xStart + 200)
+    expect(onItemDragComplete).not.toHaveBeenCalled()
+  })
+
+  it('計算上限を超える長期工程（開始が日曜）', () => {
+    const item = mk('huge', '架空の超長期', { start_date: '2026-12-20', end_date: '2029-12-31' })
+    const { onItemDragComplete } = render({ items: [ITEMS[0], item], draftItems: [] })
+    const s = segs(rowOf('架空の超長期'))
+    drag(s[1], slotX('2026-12-21', 'am'), slotX('2026-12-22', 'am'))
+    expect(onItemDragComplete).not.toHaveBeenCalled()
+    expect(container.querySelector('[role="alert"]')!.textContent).toContain('移動しませんでした')
   })
 })
