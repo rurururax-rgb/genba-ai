@@ -77,6 +77,9 @@ function render(props: Partial<React.ComponentProps<typeof ScheduleTimeline>> = 
   })
   const sc = scroller()
   Object.defineProperty(sc, 'clientWidth', { configurable: true, get: () => VIEW_WIDTH })
+  // jsdom の scrollWidth は 0。そのままだと自動スクロールの各フレームで「右端に近い」と判定され表示日数を増やし続け、
+  // 巨大な表を描き直して CPU を使い切る（並列に動く他のテストが時間切れになる）。十分な幅を返す
+  Object.defineProperty(sc, 'scrollWidth', { configurable: true, get: () => 100_000 })
   sc.getBoundingClientRect = () => ({ left: 0, top: 0, right: VIEW_WIDTH, bottom: 400, width: VIEW_WIDTH, height: 400, x: 0, y: 0, toJSON() {} }) as DOMRect
   return { onItemClick, onDraftClick, onItemDragComplete, onDraftDragComplete }
 }
