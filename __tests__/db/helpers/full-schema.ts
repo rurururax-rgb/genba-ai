@@ -9,6 +9,8 @@
  * - リポジトリに CREATE TABLE が無いテーブル（本番で直接作られた）は、現行 API が使う列だけの代用定義を置く：
  *     cost_ledger_invoices（BASE_INVOICES_SQL）、estimate_revisions・estimate_items.retail_price / row_type（ESTIMATE_REVISIONS_SQL）
  *   本番の実際の定義・RLS は適用前の読み取り専用 SQL で確かめる。
+ *   estimate_revisions の代用定義は、それに制約を足す migration（ESTIMATE_REVISIONS_MATCH）の直前に置く
+ *   （その migration を除くときは最後に置く）。
  */
 
 import { readdirSync, readFileSync } from 'node:fs'
@@ -25,6 +27,8 @@ const SKIP = new Set([
 ])
 const TRGM = '20260815000000_add_pg_trgm_search_functions.sql'
 const COST_LEDGER_ITEMS = '20260912000001_reconcile_cost_ledger_items.sql'
+/** estimate_revisions に複合外部キーを足す migration（表そのものは作らない。本番で直接作られた表のため） */
+export const ESTIMATE_REVISIONS_MATCH = '20261219000001_enforce_estimate_revisions_project_company_match.sql'
 
 const BASE_SQL = `
 DO $$ BEGIN
@@ -47,7 +51,10 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO anon, authentic
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON FUNCTIONS TO anon, authenticated, service_role;
 `
 
-/** estimate_revisions の代用定義（app/api/estimate-revisions が読み書きする列だけ。RLS は他テーブルと同じ形） */
+/**
+ * estimate_revisions の代用定義。列・既定値・単独の外部キー・UNIQUE (project_id, rev_number)・RLS ポリシーは本番と同じ
+ * （本番は docs/db/estimate-revisions-project-company-precheck.sql で確かめる）。
+ */
 export const ESTIMATE_REVISIONS_SQL = `
 CREATE TABLE estimate_revisions (
   id                uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -61,7 +68,8 @@ CREATE TABLE estimate_revisions (
   rounding_discount numeric,
   tax_amount        numeric,
   total             numeric,
-  created_at        timestamptz DEFAULT now()
+  created_at        timestamptz DEFAULT now(),
+  UNIQUE (project_id, rev_number)
 );
 ALTER TABLE estimate_revisions ENABLE ROW LEVEL SECURITY;
 CREATE POLICY "自社データのみ" ON estimate_revisions FOR ALL USING (
@@ -79,11 +87,15 @@ export async function applyFullSchema(c: Client, options: { skip?: string[] } = 
   const order: string[] = []
   for (const f of readdirSync(MIGRATIONS).filter(f => f.endsWith('.sql') && !skip.has(f)).sort()) {
     if (f === TRGM) continue
+    if (f >= ESTIMATE_REVISIONS_MATCH && !order.includes('__ESTIMATE_REVISIONS__')) order.push('__ESTIMATE_REVISIONS__')
     order.push(f)
     if (f === COST_LEDGER_ITEMS) order.push('__BASE_INVOICES__', TRGM)
   }
+  if (!order.includes('__ESTIMATE_REVISIONS__')) order.push('__ESTIMATE_REVISIONS__')
   for (const f of order) {
-    const sql = f === '__BASE_INVOICES__' ? BASE_INVOICES_SQL : readFileSync(path.join(MIGRATIONS, f), 'utf8')
+    const sql = f === '__BASE_INVOICES__' ? BASE_INVOICES_SQL
+      : f === '__ESTIMATE_REVISIONS__' ? ESTIMATE_REVISIONS_SQL
+      : readFileSync(path.join(MIGRATIONS, f), 'utf8')
     try {
       await c.query('BEGIN')
       await c.query(sql)
@@ -93,5 +105,4 @@ export async function applyFullSchema(c: Client, options: { skip?: string[] } = 
       throw new Error(`migration ${f} failed: ${(e as Error).message}`)
     }
   }
-  await c.query(ESTIMATE_REVISIONS_SQL)
 }
