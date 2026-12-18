@@ -17,7 +17,7 @@ import path from 'node:path'
 import type { Client } from 'pg'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { readMigration, startLocalPostgres, type LocalPostgres } from './helpers/local-postgres'
-import { applyFullSchema } from './helpers/full-schema'
+import { applyFullSchema, ESTIMATE_REVISIONS_MATCH } from './helpers/full-schema'
 
 const MIGRATION_KI001_MATCH = '20261013000002_enforce_project_company_match.sql'
 const MIGRATION = '20261014000001_enforce_project_company_match_more_tables.sql'
@@ -175,11 +175,15 @@ async function tablePrivileges(c: Client) {
   return rows
 }
 
-/** 修正前（20261014000001 だけ未適用）の DB を新しく作る */
+/**
+ * 修正前（20261014000001 だけ未適用）の DB を新しく作る。
+ * 後の PR-5（20261219000001・estimate_revisions の複合外部キー）は PR-3 の後に適用するものなので、PR-3 適用前の DB には入れない
+ * （PR-3 の適用スクリプトは、projects (id, company_id) を参照する複合外部キーが PR-3 の分だけであることを確かめる）。
+ */
 async function freshDb(name: string, skip: string[] = [MIGRATION]) {
   await server.createDatabase(name)
   const c = await server.connect(name)
-  await applyFullSchema(c, { skip: [...skip, MIGRATION_ONE_COMPANY] })
+  await applyFullSchema(c, { skip: [...skip, MIGRATION_ONE_COMPANY, ESTIMATE_REVISIONS_MATCH] })
   await seed(c)
   return c
 }
