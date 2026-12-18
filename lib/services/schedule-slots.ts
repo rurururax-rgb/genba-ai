@@ -642,23 +642,67 @@ export function touchesNonWorking(info: NonWorkingInfo | null): boolean {
   return info !== null && (info.startOff || info.endOff)
 }
 
+// ── 探索の成功を確かめながら進む（休業日にかかる工程の計算専用） ──────────────
+// nextWorkingSlot / previousWorkingSlot は 56 スロットで探索を打ち切り、そのとき休業日のスロットを返す。
+// advanceWorkingSlots はそれを繰り返すため、途中で打ち切られても次の反復で偶然稼働日に着くと、
+// 正しくない位置（例: PM のはずが AM）を稼働日として返してしまう。
+// 以下の関数は 1 回ごとに稼働スロットに着いたかを確かめ、着かなければ null（計算を中止）を返す。
+// 通常の工程（開始・終了とも稼働スロット上）は従来の関数をそのまま使う。
+
+/** 次の稼働スロット（start が稼働なら start）。探索の上限で見つからなければ null */
+export function nextWorkingSlotStrict(start: SlotInfo, options: ScheduleCalendarOptions): SlotInfo | null {
+  const s = nextWorkingSlot(start, options)
+  return isWorkingSlot(s, options) ? s : null
+}
+
+/** 前の稼働スロット（start が稼働なら start）。探索の上限で見つからなければ null */
+export function previousWorkingSlotStrict(start: SlotInfo, options: ScheduleCalendarOptions): SlotInfo | null {
+  const s = previousWorkingSlot(start, options)
+  return isWorkingSlot(s, options) ? s : null
+}
+
+/**
+ * 稼働スロットを n 個分前進（n < 0 は後退）。advanceWorkingSlots と同じ進み方だが、
+ * 1 スロットごとの探索がすべて成功したときだけ結果を返す（途中で上限に達したら null）。
+ * start は稼働スロットであること（休業日なら null）
+ */
+export function advanceWorkingSlotsStrict(start: SlotInfo, n: number, options: ScheduleCalendarOptions): SlotInfo | null {
+  if (!isWorkingSlot(start, options)) return null
+  let slot: SlotInfo | null = start
+  for (let i = 0; i < Math.abs(n); i++) {
+    slot = n > 0
+      ? nextWorkingSlotStrict(advanceOneSlot(slot), options)
+      : previousWorkingSlotStrict(decrementOneSlot(slot), options)
+    if (!slot) return null
+  }
+  return slot
+}
+
+/** a が b より後か（スロット単位） */
+function slotAfter(a: SlotInfo, b: SlotInfo): boolean {
+  return a.date > b.date || (a.date === b.date && a.period === 'pm' && b.period === 'am')
+}
+
 /**
  * 開始・終了の一方が休業日で、稼働スロットを 1 つ以上含む工程の移動。
  * 最初の稼働スロットを基準に workingDelta だけ動かし、稼働スロット数（工期）を保つ。
  * 例: 日曜 AM〜月曜 PM（稼働 2 スロット）を +1 → 月曜 PM〜火曜 AM
+ * 移動量 0 なら item をそのまま返す。計算できない（長すぎる工程・途中の探索が上限に達した）ときは null
  */
 export function moveItemTouchingNonWorking(
   item:         ItemDates,
   workingDelta: number,
   options:      ScheduleCalendarOptions,
-): ItemDates {
+): ItemDates | null {
+  if (workingDelta === 0) return item
   const info = getNonWorkingInfo(item, options)
-  if (!info || info.exceeded || info.workingSlots === 0 || workingDelta === 0) return item
-  const anchor   = nextWorkingSlot({ date: item.start_date, period: item.start_period }, options)
-  // 探索の上限で止まった（基準の稼働スロットが見つからない）なら動かさない
-  if (!isWorkingSlot(anchor, options)) return item
-  const newStart = advanceWorkingSlots(anchor, workingDelta, options)
-  const newEnd   = advanceWorkingSlots(newStart, info.workingSlots - 1, options)
+  if (!info || info.exceeded || info.workingSlots === 0) return null
+  const anchor = nextWorkingSlotStrict({ date: item.start_date, period: item.start_period }, options)
+  if (!anchor) return null
+  const newStart = advanceWorkingSlotsStrict(anchor, workingDelta, options)
+  if (!newStart) return null
+  const newEnd = advanceWorkingSlotsStrict(newStart, info.workingSlots - 1, options)
+  if (!newEnd) return null
   return {
     start_date: newStart.date, start_period: newStart.period,
     end_date:   newEnd.date,   end_period:   newEnd.period,
@@ -669,22 +713,63 @@ export function moveItemTouchingNonWorking(
  * 休業日だけにある工程（稼働スロット 0）を、指定した稼働日へ置く。
  * - 開始の AM/PM は元のまま（AM 開始の 1 日工程は AM〜PM の 1 日のまま。PM 開始の半日工程は PM の半日）
  * - 工期はカレンダー上のスロット数を稼働スロット数として保つ（日曜の 1 日工程 → 稼働日の 1 日。半日 → 半日）
- * targetDate が休業日なら、その後の最初の稼働日に置く。
+ * targetDate が休業日なら、その後の最初の稼働日に置く。計算できないときは null
  */
 export function placeNonWorkingItemOn(
   item:       ItemDates,
   targetDate: string,
   options:    ScheduleCalendarOptions,
-): ItemDates {
+): ItemDates | null {
   const info = getNonWorkingInfo(item, options)
-  if (!info || info.exceeded) return item
-  const newStart = nextWorkingSlot({ date: targetDate, period: item.start_period }, options)
-  if (!isWorkingSlot(newStart, options)) return item
-  const newEnd   = advanceWorkingSlots(newStart, info.calendarSlots - 1, options)
+  if (!info || info.exceeded) return null
+  const newStart = nextWorkingSlotStrict({ date: targetDate, period: item.start_period }, options)
+  if (!newStart) return null
+  const newEnd = advanceWorkingSlotsStrict(newStart, info.calendarSlots - 1, options)
+  if (!newEnd) return null
   return {
     start_date: newStart.date, start_period: newStart.period,
     end_date:   newEnd.date,   end_period:   newEnd.period,
   }
+}
+
+/**
+ * 開始・終了が休業日の工程のリサイズ。休業日にある端は最初（最後）の稼働スロットから数える。
+ * resizeItemStartByWorking / resizeItemEndByWorking → snapResize*ToWorking と同じ規則
+ * （反対側の端を越えたら反対側に止め、稼働スロットへ寄せる）で、途中の探索がすべて成功したときだけ結果を返す。
+ * 反対側の端は変えない。移動量 0 なら item、計算できないときは null
+ */
+export function resizeItemTouchingNonWorking(
+  item:         ItemDates,
+  side:         'start' | 'end',
+  workingDelta: number,
+  options:      ScheduleCalendarOptions,
+): ItemDates | null {
+  if (workingDelta === 0) return item
+  const info = getNonWorkingInfo(item, options)
+  if (!info || info.exceeded) return null
+  const start: SlotInfo = { date: item.start_date, period: item.start_period }
+  const end:   SlotInfo = { date: item.end_date,   period: item.end_period }
+  if (side === 'start') {
+    const anchor = nextWorkingSlotStrict(start, options)
+    if (!anchor) return null
+    let s = advanceWorkingSlotsStrict(anchor, workingDelta, options)
+    if (!s) return null
+    if (slotAfter(s, end)) s = end
+    let snapped = nextWorkingSlotStrict(s, options)
+    if (!snapped) return null
+    if (slotAfter(snapped, end)) snapped = previousWorkingSlotStrict(end, options)
+    if (!snapped) return null
+    return { ...item, start_date: snapped.date, start_period: snapped.period }
+  }
+  const anchor = previousWorkingSlotStrict(end, options)
+  if (!anchor) return null
+  let e = advanceWorkingSlotsStrict(anchor, workingDelta, options)
+  if (!e) return null
+  if (slotAfter(start, e)) e = start
+  let snapped = nextWorkingSlotStrict(e, options)
+  if (snapped && slotAfter(start, snapped)) snapped = nextWorkingSlotStrict(start, options)
+  if (!snapped) return null
+  return { ...item, end_date: snapped.date, end_period: snapped.period }
 }
 
 /**

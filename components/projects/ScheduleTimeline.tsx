@@ -11,9 +11,9 @@ import {
   getTimelineColumns, getTimelineTotalWidth,
   buildColumnLayout, pointerXToSlot,
   DEFAULT_CALENDAR,
-  getNonWorkingInfo, touchesNonWorking, moveItemTouchingNonWorking, placeNonWorkingItemOn, anchorForResize,
-  isValidNonWorkingDragResult, isWorkingDay,
-  type NonWorkingInfo,
+  getNonWorkingInfo, touchesNonWorking, moveItemTouchingNonWorking, placeNonWorkingItemOn, resizeItemTouchingNonWorking,
+  isValidNonWorkingDragResult,
+  type NonWorkingInfo, type NonWorkingDragKind,
   type ItemDates, type TimelineColumn, type ScheduleCalendarOptions,
   type ColumnLayout,
   SLOT_WIDTH, NON_WORKING_WIDTH,
@@ -131,30 +131,24 @@ function computeNonWorkingDrag(orig: ItemDates, ds: DragState, options: Schedule
   // 休業日だけの工程：ポインターの下の稼働日へ置く（AM/PM と工期を保つ）。リサイズはできない
   if (nw.allOff) {
     if (ds.type !== 'move' || !ds.targetDate) return { dates: orig, ok: true }
-    const dates = placeNonWorkingItemOn(orig, ds.targetDate, options)
-    return { dates, ok: isValidNonWorkingDragResult(orig, dates, 'place', options) }
+    return checked(orig, placeNonWorkingItemOn(orig, ds.targetDate, options), 'place', options)
   }
   if (ds.currentDeltaSlots === 0) return { dates: orig, ok: true }
-  // 開始・終了が休業日の工程：最初（最後）の稼働スロットを基準にする
-  let dates: ItemDates
+  // 開始・終了が休業日の工程：最初（最後）の稼働スロットを基準にする。途中の探索が上限に達したら null（保存しない）
   switch (ds.type) {
     case 'move':
-      dates = moveItemTouchingNonWorking(orig, ds.currentDeltaSlots, options)
-      return { dates, ok: isValidNonWorkingDragResult(orig, dates, 'move', options) }
-    case 'resize-start': {
-      const a = anchorForResize(orig, 'start', options)
-      // 基準の稼働スロットが探索の上限で見つからない → 保証できない
-      if (!isWorkingDay(a.start_date, options)) return { dates: orig, ok: false }
-      dates = snapResizeStartToWorking(resizeItemStartByWorking(a, ds.currentDeltaSlots, options), options)
-      return { dates, ok: isValidNonWorkingDragResult(orig, dates, 'resize-start', options) }
-    }
-    case 'resize-end': {
-      const a = anchorForResize(orig, 'end', options)
-      if (!isWorkingDay(a.end_date, options)) return { dates: orig, ok: false }
-      dates = snapResizeEndToWorking(resizeItemEndByWorking(a, ds.currentDeltaSlots, options), options)
-      return { dates, ok: isValidNonWorkingDragResult(orig, dates, 'resize-end', options) }
-    }
+      return checked(orig, moveItemTouchingNonWorking(orig, ds.currentDeltaSlots, options), 'move', options)
+    case 'resize-start':
+      return checked(orig, resizeItemTouchingNonWorking(orig, 'start', ds.currentDeltaSlots, options), 'resize-start', options)
+    case 'resize-end':
+      return checked(orig, resizeItemTouchingNonWorking(orig, 'end', ds.currentDeltaSlots, options), 'resize-end', options)
   }
+}
+
+/** 計算結果（null は計算中止）を、保存してよい日程か確かめた形にする */
+function checked(orig: ItemDates, dates: ItemDates | null, kind: NonWorkingDragKind, options: ScheduleCalendarOptions): { dates: ItemDates; ok: boolean } {
+  if (!dates) return { dates: orig, ok: false }
+  return { dates, ok: isValidNonWorkingDragResult(orig, dates, kind, options) }
 }
 
 function applyDrag(orig: ItemDates, ds: DragState, options: ScheduleCalendarOptions): ItemDates {
