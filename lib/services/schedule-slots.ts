@@ -587,3 +587,243 @@ export function detectConflictIds(items: ConflictableItem[]): Set<string> {
   }
   return conflictedIds
 }
+
+// ── 休業日にかかる工程（開始・終了が休業日／休業日だけにある工程） ────────
+//
+// 工程編集フォームでは休業日にも登録でき、休業日設定の変更で既存の工程が休業日に重なることもある。
+// 既存の working slot 計算は「開始・終了が稼働スロット上」を前提にしているため、そのまま使うと
+//   - 休業日だけの工程は稼働スロット数 0 → countWorkingSlots() が 1 として扱い、1 日工程が半日になる
+//   - 開始が休業日の工程は、移動すると休業日の分だけずれる
+// ここではそれらの工程だけを扱う。開始・終了とも稼働スロット上の工程は既存の関数をそのまま使う（仕様を変えない）。
+// どの関数も、利用者のドラッグ操作の結果を計算するだけで、既存の工程を自動で書き換えない。
+
+export type NonWorkingInfo = {
+  /** 工程が覆う稼働スロット数（0 もありうる。countWorkingSlots と違い 1 に切り上げない） */
+  workingSlots:  number
+  /** 工程が覆うカレンダー上のスロット数（休業日も数える） */
+  calendarSlots: number
+  /** 開始スロットが休業日 */
+  startOff:      boolean
+  /** 終了スロットが休業日 */
+  endOff:        boolean
+  /** すべて休業日（稼働スロットが 0） */
+  allOff:        boolean
+  /** 工程が長すぎて数えていない（MAX_NONWORKING_SPAN_SLOTS 超）。workingSlots は信用できない */
+  exceeded:      boolean
+}
+
+/** 休業日にかかる工程の計算で数えるスロット数の上限（1000 日分）。超える工程は移動・リサイズの結果を保証しない */
+export const MAX_NONWORKING_SPAN_SLOTS = 2000
+
+/** 工程が休業日にどうかかっているか。日付が無い・開始 > 終了なら null */
+export function getNonWorkingInfo(dates: ItemDates, options: ScheduleCalendarOptions): NonWorkingInfo | null {
+  if (!dates.start_date || !dates.end_date) return null
+  const startAbs = datePeriodToAbsSlot(dates.start_date, dates.start_period, dates.start_date)
+  const endAbs   = datePeriodToAbsSlot(dates.end_date,   dates.end_period,   dates.start_date)
+  if (endAbs < startAbs) return null
+  const calendarSlots = endAbs - startAbs + 1
+  const startOff = !isWorkingDay(dates.start_date, options)
+  const endOff   = !isWorkingDay(dates.end_date, options)
+  // 上限を超える工程は途中までしか数えられないので、数えずに「保証できない」とする（途中までの数で工期を決めない）
+  if (calendarSlots > MAX_NONWORKING_SPAN_SLOTS) {
+    return { workingSlots: 0, calendarSlots, startOff, endOff, allOff: false, exceeded: true }
+  }
+  let working = 0
+  let cursor: SlotInfo = { date: dates.start_date, period: dates.start_period }
+  for (let i = 0; i < calendarSlots; i++) {
+    if (isWorkingSlot(cursor, options)) working++
+    cursor = advanceOneSlot(cursor)
+  }
+  return { workingSlots: working, calendarSlots, startOff, endOff, allOff: working === 0, exceeded: false }
+}
+
+/** 開始または終了が休業日にある工程か（ドラッグで専用の計算を使う工程） */
+export function touchesNonWorking(info: NonWorkingInfo | null): boolean {
+  return info !== null && (info.startOff || info.endOff)
+}
+
+// ── 探索の成功を確かめながら進む（休業日にかかる工程の計算専用） ──────────────
+// nextWorkingSlot / previousWorkingSlot は 56 スロットで探索を打ち切り、そのとき休業日のスロットを返す。
+// advanceWorkingSlots はそれを繰り返すため、途中で打ち切られても次の反復で偶然稼働日に着くと、
+// 正しくない位置（例: PM のはずが AM）を稼働日として返してしまう。
+// 以下の関数は 1 回ごとに稼働スロットに着いたかを確かめ、着かなければ null（計算を中止）を返す。
+// 通常の工程（開始・終了とも稼働スロット上）は従来の関数をそのまま使う。
+
+/** 次の稼働スロット（start が稼働なら start）。探索の上限で見つからなければ null */
+export function nextWorkingSlotStrict(start: SlotInfo, options: ScheduleCalendarOptions): SlotInfo | null {
+  const s = nextWorkingSlot(start, options)
+  return isWorkingSlot(s, options) ? s : null
+}
+
+/** 前の稼働スロット（start が稼働なら start）。探索の上限で見つからなければ null */
+export function previousWorkingSlotStrict(start: SlotInfo, options: ScheduleCalendarOptions): SlotInfo | null {
+  const s = previousWorkingSlot(start, options)
+  return isWorkingSlot(s, options) ? s : null
+}
+
+/**
+ * 稼働スロットを n 個分前進（n < 0 は後退）。advanceWorkingSlots と同じ進み方だが、
+ * 1 スロットごとの探索がすべて成功したときだけ結果を返す（途中で上限に達したら null）。
+ * start は稼働スロットであること（休業日なら null）
+ */
+export function advanceWorkingSlotsStrict(start: SlotInfo, n: number, options: ScheduleCalendarOptions): SlotInfo | null {
+  if (!isWorkingSlot(start, options)) return null
+  let slot: SlotInfo | null = start
+  for (let i = 0; i < Math.abs(n); i++) {
+    slot = n > 0
+      ? nextWorkingSlotStrict(advanceOneSlot(slot), options)
+      : previousWorkingSlotStrict(decrementOneSlot(slot), options)
+    if (!slot) return null
+  }
+  return slot
+}
+
+/** a が b より後か（スロット単位） */
+function slotAfter(a: SlotInfo, b: SlotInfo): boolean {
+  return a.date > b.date || (a.date === b.date && a.period === 'pm' && b.period === 'am')
+}
+
+/**
+ * 開始・終了の一方が休業日で、稼働スロットを 1 つ以上含む工程の移動。
+ * 最初の稼働スロットを基準に workingDelta だけ動かし、稼働スロット数（工期）を保つ。
+ * 例: 日曜 AM〜月曜 PM（稼働 2 スロット）を +1 → 月曜 PM〜火曜 AM
+ * 移動量 0 なら item をそのまま返す。計算できない（長すぎる工程・途中の探索が上限に達した）ときは null
+ */
+export function moveItemTouchingNonWorking(
+  item:         ItemDates,
+  workingDelta: number,
+  options:      ScheduleCalendarOptions,
+): ItemDates | null {
+  if (workingDelta === 0) return item
+  const info = getNonWorkingInfo(item, options)
+  if (!info || info.exceeded || info.workingSlots === 0) return null
+  const anchor = nextWorkingSlotStrict({ date: item.start_date, period: item.start_period }, options)
+  if (!anchor) return null
+  const newStart = advanceWorkingSlotsStrict(anchor, workingDelta, options)
+  if (!newStart) return null
+  const newEnd = advanceWorkingSlotsStrict(newStart, info.workingSlots - 1, options)
+  if (!newEnd) return null
+  return {
+    start_date: newStart.date, start_period: newStart.period,
+    end_date:   newEnd.date,   end_period:   newEnd.period,
+  }
+}
+
+/**
+ * 休業日だけにある工程（稼働スロット 0）を、指定した稼働日へ置く。
+ * - 開始の AM/PM は元のまま（AM 開始の 1 日工程は AM〜PM の 1 日のまま。PM 開始の半日工程は PM の半日）
+ * - 工期はカレンダー上のスロット数を稼働スロット数として保つ（日曜の 1 日工程 → 稼働日の 1 日。半日 → 半日）
+ * targetDate が休業日なら、その後の最初の稼働日に置く。計算できないときは null
+ */
+export function placeNonWorkingItemOn(
+  item:       ItemDates,
+  targetDate: string,
+  options:    ScheduleCalendarOptions,
+): ItemDates | null {
+  const info = getNonWorkingInfo(item, options)
+  if (!info || info.exceeded) return null
+  const newStart = nextWorkingSlotStrict({ date: targetDate, period: item.start_period }, options)
+  if (!newStart) return null
+  const newEnd = advanceWorkingSlotsStrict(newStart, info.calendarSlots - 1, options)
+  if (!newEnd) return null
+  return {
+    start_date: newStart.date, start_period: newStart.period,
+    end_date:   newEnd.date,   end_period:   newEnd.period,
+  }
+}
+
+/**
+ * 開始・終了が休業日の工程のリサイズ。休業日にある端は最初（最後）の稼働スロットから数える。
+ * resizeItemStartByWorking / resizeItemEndByWorking → snapResize*ToWorking と同じ規則
+ * （反対側の端を越えたら反対側に止め、稼働スロットへ寄せる）で、途中の探索がすべて成功したときだけ結果を返す。
+ * 反対側の端は変えない。移動量 0 なら item、計算できないときは null
+ */
+export function resizeItemTouchingNonWorking(
+  item:         ItemDates,
+  side:         'start' | 'end',
+  workingDelta: number,
+  options:      ScheduleCalendarOptions,
+): ItemDates | null {
+  if (workingDelta === 0) return item
+  const info = getNonWorkingInfo(item, options)
+  if (!info || info.exceeded) return null
+  const start: SlotInfo = { date: item.start_date, period: item.start_period }
+  const end:   SlotInfo = { date: item.end_date,   period: item.end_period }
+  if (side === 'start') {
+    const anchor = nextWorkingSlotStrict(start, options)
+    if (!anchor) return null
+    let s = advanceWorkingSlotsStrict(anchor, workingDelta, options)
+    if (!s) return null
+    if (slotAfter(s, end)) s = end
+    let snapped = nextWorkingSlotStrict(s, options)
+    if (!snapped) return null
+    if (slotAfter(snapped, end)) snapped = previousWorkingSlotStrict(end, options)
+    if (!snapped) return null
+    return { ...item, start_date: snapped.date, start_period: snapped.period }
+  }
+  const anchor = previousWorkingSlotStrict(end, options)
+  if (!anchor) return null
+  let e = advanceWorkingSlotsStrict(anchor, workingDelta, options)
+  if (!e) return null
+  if (slotAfter(start, e)) e = start
+  let snapped = nextWorkingSlotStrict(e, options)
+  if (snapped && slotAfter(start, snapped)) snapped = nextWorkingSlotStrict(start, options)
+  if (!snapped) return null
+  return { ...item, end_date: snapped.date, end_period: snapped.period }
+}
+
+/**
+ * リサイズの基準をそろえる。休業日にある開始（終了）は、最初（最後）の稼働スロットから数える。
+ * 反対側の端は変えない（終了が休業日の工程の開始をリサイズしても、終了は休業日のまま）。
+ * 開始・終了とも稼働スロット上の工程はそのまま返す。
+ */
+export function anchorForResize(
+  item:    ItemDates,
+  side:    'start' | 'end',
+  options: ScheduleCalendarOptions,
+): ItemDates {
+  if (side === 'start') {
+    const s = nextWorkingSlot({ date: item.start_date, period: item.start_period }, options)
+    return { ...item, start_date: s.date, start_period: s.period }
+  }
+  const e = previousWorkingSlot({ date: item.end_date, period: item.end_period }, options)
+  return { ...item, end_date: e.date, end_period: e.period }
+}
+
+/** 休業日にかかる工程のドラッグの種類 */
+export type NonWorkingDragKind = 'place' | 'move' | 'resize-start' | 'resize-end'
+
+/**
+ * 休業日にかかる工程のドラッグ結果が、保存してよい日程かを確かめる。
+ * nextWorkingSlot / previousWorkingSlot には探索の上限（56 スロット）があり、長い休業が続くと休業日のスロットを返す。
+ * 上限で止まった結果や数えきれない長期工程の結果は保存しない（false）。
+ * - 開始 ≤ 終了、数えられる長さであること
+ * - place（休業日だけの工程を置く）: 開始・終了が稼働日、開始の AM/PM が元のまま、稼働スロット数 = 元のカレンダー上のスロット数
+ * - move（開始・終了が休業日の工程を動かす）: 開始・終了が稼働日、稼働スロット数が元と同じ
+ * - resize-start / resize-end: 動かした端が稼働日、動かしていない端が元のまま、稼働スロットが 1 以上
+ */
+export function isValidNonWorkingDragResult(
+  orig:    ItemDates,
+  result:  ItemDates,
+  kind:    NonWorkingDragKind,
+  options: ScheduleCalendarOptions,
+): boolean {
+  const before = getNonWorkingInfo(orig, options)
+  const after  = getNonWorkingInfo(result, options)
+  if (!before || !after || before.exceeded || after.exceeded) return false
+  switch (kind) {
+    case 'place':
+      return !after.startOff && !after.endOff
+        && result.start_period === orig.start_period
+        && after.workingSlots === before.calendarSlots
+    case 'move':
+      return before.workingSlots > 0 && !after.startOff && !after.endOff
+        && after.workingSlots === before.workingSlots
+    case 'resize-start':
+      return !after.startOff && after.workingSlots >= 1
+        && result.end_date === orig.end_date && result.end_period === orig.end_period
+    case 'resize-end':
+      return !after.endOff && after.workingSlots >= 1
+        && result.start_date === orig.start_date && result.start_period === orig.start_period
+  }
+}
