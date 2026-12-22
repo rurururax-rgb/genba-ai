@@ -32,7 +32,7 @@ const ITEMS: ScheduleItem[] = [
   mk('b', '架空の配線', { category: '電気', vendor_name: null, memo: null, start_date: '2026-12-15', end_date: '2026-12-15', end_period: 'am' }),
   mk('c', '架空の防水', { category: '防水', vendor_name: '架空防水', memo: '短いメモ', status: 'delayed', start_date: '2026-12-19', end_date: '2026-12-21' }),
   mk('d', '架空の片付け', { category: null, vendor_name: '', start_date: '2026-12-16', end_date: '2026-12-16' }),
-  mk('e', '架空の長期工程', { category: '外構', vendor_name: 'とても長い名前の架空の外構工事業者株式会社東日本支店', start_date: '2026-12-14', end_date: '2028-06-30' }),  // 表示の上限（約 6 か月）を超える
+  mk('e', '架空の長期工程', { category: '外構', vendor_name: 'とても長い名前の架空の外構工事業者株式会社東日本支店', start_date: '2026-12-14', end_date: '2027-01-31' }),
 ]
 const DRAFTS: AIScheduleDraftItem[] = [{
   _draft_id: 'draft-1', name: '架空の塗装', category: '塗装', vendor_name: '架空塗装', duration_slots: 4, memo: null,
@@ -207,7 +207,8 @@ describe('休業日・表示期間の端', () => {
   })
 
   it('右端で切れるバーは ▶、次週に送ると左端で切れるバーに ◀ と工程名', () => {
-    render()
+    // 表示の上限（約 6 か月）を超える工程は右端で切れる。この工程があると表示が長くなる（描画が重い）ので、このテストだけで使う
+    render({ items: ITEMS.map(i => (i.id === 'e' ? { ...i, end_date: '2028-06-30' } : i)) })
     expect(rowOf('架空の長期工程').textContent).toContain('▶')
     const next = Array.from(container.querySelectorAll('button')).find(b => b.textContent === '次週 →')!
     act(() => { next.click() })
