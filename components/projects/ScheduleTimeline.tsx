@@ -339,6 +339,10 @@ export function ScheduleTimeline({
     [viewStart, items, draftItems],
   )
   const displayDays = getTimelineDays(numDays, requiredDays)
+  // 一度広げた表示日数は保つ（最後の工程の短縮・削除・AI 工程案の破棄・保存失敗による元の日程への復元で
+  // requiredDays が減っても、表示期間を縮めてスクロール位置を戻さない）。上限は getTimelineDays が守る。
+  // レンダー中の state 更新（React が確定前に描き直すので、縮んだ表示は一度も出ない）
+  if (displayDays > numDays) setNumDays(displayDays)
   const displayDaysRef = useRef(displayDays)
   useEffect(() => { displayDaysRef.current = displayDays }, [displayDays])
 

@@ -189,3 +189,70 @@ describe('行の描き直しを減らしても、編集を開くと最新の工�
     expect(onItemClick).toHaveBeenLastCalledWith(updated)
   })
 })
+
+describe('一度広げた表示期間は縮めない（スクロール位置を戻さない）', () => {
+  const short = mk('a', '架空の着工', { start_date: '2026-12-17', end_date: '2026-12-25' })
+  const last  = mk('z', '架空の仕上げ', { start_date: '2027-02-20', end_date: '2027-02-28' })
+  const extended = dayDiff(addDays('2027-02-28', TIMELINE_TAIL_DAYS), '2026-12-14') + 1   // 12/14〜3/14
+
+  function expectKept(after: Partial<Props>) {
+    render({ items: [short, last] })
+    expect(headerDates()).toBe(extended)
+    scroller().scrollLeft = 2400
+    render(after)
+    expect(headerDates()).toBe(extended)
+    expect(rangeLabel()).toBe('2026/12/14 〜 2027/03/14')
+    expect(scroller().scrollLeft).toBe(2400)
+  }
+
+  it('最後の工程の終了日を短くする', () => {
+    expectKept({ items: [short, { ...last, end_date: '2027-01-08' }] })
+  })
+
+  it('最後の工程を削除する', () => {
+    expectKept({ items: [short] })
+  })
+
+  it('長い AI 工程案を破棄する', () => {
+    render({ items: [short], draftItems: [draft('2027-02-01', '2027-02-28')] })
+    expect(headerDates()).toBe(extended)
+    scroller().scrollLeft = 2400
+    render({ items: [short], draftItems: [] })
+    expect(headerDates()).toBe(extended)
+    expect(scroller().scrollLeft).toBe(2400)
+  })
+
+  it('ドラッグで延ばした工期の保存に失敗し、元の日程に戻る', () => {
+    // ScheduleTab は保存前に新しい日程を反映し（楽観的更新）、失敗すると元の工程に戻す
+    render({ items: [short, last] })
+    scroller().scrollLeft = 2400
+    render({ items: [short, { ...last, end_date: '2027-03-31' }] })
+    const grown = dayDiff(addDays('2027-03-31', TIMELINE_TAIL_DAYS), '2026-12-14') + 1
+    expect(headerDates()).toBe(grown)
+    render({ items: [short, last] })
+    expect(headerDates()).toBe(grown)
+    expect(scroller().scrollLeft).toBe(2400)
+  })
+
+  it('保った日数も上限は超えない', () => {
+    render({ items: [mk('h', '架空の超長期', { start_date: '2026-12-17', end_date: '2029-06-30' })] })
+    expect(headerDates()).toBe(TIMELINE_MAX_DAYS)
+    render({ items: [short] })
+    expect(headerDates()).toBe(TIMELINE_MAX_DAYS)
+  })
+
+  it('「次週」「前週」「今日」の移動は従来どおり（表示開始日が動き、日数は保つ）', () => {
+    render({ items: [short, last] })
+    const btn = (t: string) => Array.from(container.querySelectorAll('button')).find(b => b.textContent === t)!
+    act(() => { btn('次週 →').click() })
+    expect(rangeLabel().startsWith('2026/12/21 〜')).toBe(true)
+    expect(headerDates()).toBe(extended)
+    act(() => { btn('← 前週').click() })
+    act(() => { btn('← 前週').click() })
+    expect(rangeLabel().startsWith('2026/12/07 〜')).toBe(true)
+    // 表示開始が早まった分、最後の工程＋予備日数まで届くように伸びる
+    expect(headerDates()).toBe(dayDiff(addDays('2027-02-28', TIMELINE_TAIL_DAYS), '2026-12-07') + 1)
+    act(() => { btn('今日').click() })
+    expect(rangeLabel().startsWith('2026/12/11 〜')).toBe(true)
+  })
+})
