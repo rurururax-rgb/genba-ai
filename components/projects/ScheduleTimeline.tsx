@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
+import { useState, useEffect, useCallback, useRef, useMemo, memo } from 'react'
 import type { ScheduleItem } from '@/lib/services/schedule'
 import type { AIScheduleDraftItem } from '@/lib/ai/schedule/generate-schedule'
 import {
@@ -13,6 +13,7 @@ import {
   DEFAULT_CALENDAR,
   getNonWorkingInfo, touchesNonWorking, moveItemTouchingNonWorking, placeNonWorkingItemOn, resizeItemTouchingNonWorking,
   isValidNonWorkingDragResult,
+  getRequiredTimelineDays, getTimelineDays, TIMELINE_MAX_DAYS,
   type NonWorkingInfo, type NonWorkingDragKind,
   type ItemDates, type TimelineColumn, type ScheduleCalendarOptions,
   type ColumnLayout,
@@ -27,7 +28,9 @@ import {
 // ── 定数 ─────────────────────────────────────────────────────
 
 const LEFT_WIDTH    = 188
-const INIT_NUM_DAYS = 60   // 初期表示日数
+const INIT_NUM_DAYS = 60   // 初期表示日数（工程の最後の日＋予備日数がこれより先なら、そこまで表示する）
+const EXTEND_DAYS   = 30   // 右端に近づいたときに増やす日数
+const EXTEND_ZONE   = 300  // 右端からこの距離(px)以内にスクロールしたら日数を増やす
 const AUTO_PAN_ZONE = 80   // エッジゾーン(px)
 const AUTO_PAN_SPEE = 7    // スクロール速度(px/frame)
 
@@ -195,6 +198,12 @@ function nonWorkingNote(info: NonWorkingInfo | null): string | null {
   return null
 }
 
+/** 表示期間の見出し。年をまたぐときは年も出す（長い表示期間で「12/14 〜 12/14」のように紛らわしくならないように） */
+function formatRangeLabel(start: string, end: string): string {
+  if (start.slice(0, 4) === end.slice(0, 4)) return `${start.slice(5).replace('-', '/')} 〜 ${end.slice(5).replace('-', '/')}`
+  return `${start.replaceAll('-', '/')} 〜 ${end.replaceAll('-', '/')}`
+}
+
 function sameDates(a: ItemDates, b: ItemDates): boolean {
   return a.start_date === b.start_date && a.start_period === b.start_period
     && a.end_date === b.end_date && a.end_period === b.end_period
@@ -323,9 +332,31 @@ export function ScheduleTimeline({
 
   useEffect(() => () => { if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current) }, [])
 
+  // 表示日数：登録済みの工程・AI 工程案の最後の日＋予備日数まで（工程の追加・編集・保存したドラッグ・AI 工程案の生成で props が
+  // 変わると自動で伸びる）。上限 TIMELINE_MAX_DAYS。列は右に足すだけなので、スクロール位置は変わらない
+  const requiredDays = useMemo(
+    () => getRequiredTimelineDays(viewStart, [...items, ...(draftItems ?? [])]),
+    [viewStart, items, draftItems],
+  )
+  const displayDays = getTimelineDays(numDays, requiredDays)
+  // 一度広げた表示日数は保つ（最後の工程の短縮・削除・AI 工程案の破棄・保存失敗による元の日程への復元で
+  // requiredDays が減っても、表示期間を縮めてスクロール位置を戻さない）。上限は getTimelineDays が守る。
+  // レンダー中の state 更新（React が確定前に描き直すので、縮んだ表示は一度も出ない）
+  if (displayDays > numDays) setNumDays(displayDays)
+  const displayDaysRef = useRef(displayDays)
+  useEffect(() => { displayDaysRef.current = displayDays }, [displayDays])
+
+  /** 右端の近くまでスクロールしたら日数を増やす（ドラッグ中の自動スクロール・通常の横スクロールの両方） */
+  const extendIfNearRightEdge = useCallback((el: HTMLElement) => {
+    if (displayDaysRef.current >= TIMELINE_MAX_DAYS) return
+    if (el.scrollLeft + el.clientWidth > el.scrollWidth - EXTEND_ZONE) {
+      setNumDays(Math.min(TIMELINE_MAX_DAYS, displayDaysRef.current + EXTEND_DAYS))
+    }
+  }, [])
+
   const columns = useMemo(
-    () => getTimelineColumns(viewStart, numDays, options),
-    [viewStart, numDays, options],
+    () => getTimelineColumns(viewStart, displayDays, options),
+    [viewStart, displayDays, options],
   )
   const totalWidth = useMemo(() => getTimelineTotalWidth(columns), [columns])
 
@@ -341,7 +372,7 @@ export function ScheduleTimeline({
     const obs = new ResizeObserver(([entry]) => {
       const avail = entry.contentRect.width - LEFT_WIDTH
       const needed = Math.ceil(avail / SLOT_WIDTH / 2) * 2 + 30
-      setNumDays(n => Math.max(n, needed))
+      setNumDays(n => Math.min(TIMELINE_MAX_DAYS, Math.max(n, needed)))
     })
     obs.observe(el)
     return () => obs.disconnect()
@@ -379,17 +410,15 @@ export function ScheduleTimeline({
         el.scrollLeft -= AUTO_PAN_SPEE * (1 - relLeft / AUTO_PAN_ZONE)
       } else if (relRight < AUTO_PAN_ZONE) {
         el.scrollLeft += AUTO_PAN_SPEE * (1 - relRight / AUTO_PAN_ZONE)
-        // 右端に近づいたら日数を増やす
-        if (el.scrollLeft + el.clientWidth > el.scrollWidth - 300) {
-          setNumDays(n => n + 30)
-        }
+        // 右端に近づいたら日数を増やす（上限あり）
+        extendIfNearRightEdge(el)
       }
       // マウスを止めたままでも、スクロールでポインターの下の日付は変わる → 移動量・移動先とプレビューを更新する
       if (el.scrollLeft !== before && syncPointer(ds, ds.currentPointerX, ds.currentPointerY)) setDragState({ ...ds })
       rafRef.current = requestAnimationFrame(pan)
     }
     rafRef.current = requestAnimationFrame(pan)
-  }, [syncPointer])
+  }, [syncPointer, extendIfNearRightEdge])
 
   // ── Window ポインターハンドラ ─────────────────────────────────
   useEffect(() => {
@@ -522,18 +551,16 @@ export function ScheduleTimeline({
     )
   }
 
-  // ── ヘッダー日付グループ ─────────────────────────────────────
-  const dateGroups: Array<{ date: string; colSpan: number; isNonWorking: boolean }> = []
-  for (const col of columns) {
-    const last = dateGroups[dateGroups.length - 1]
-    if (last && last.date === col.date) {
-      last.colSpan++
-    } else {
-      dateGroups.push({ date: col.date, colSpan: 1, isNonWorking: col.type === 'non-working' })
-    }
-  }
-
   const viewEnd = columns[columns.length - 1]?.date ?? viewStart
+  // 上限で工程の最後まで表示できないときの最後の日（案内用）
+  const lastDateBeyondView = (() => {
+    let last: string | null = null
+    for (const i of [...items, ...(draftItems ?? [])]) {
+      const d = i.end_date || i.start_date
+      if (d && (!last || d > last)) last = d
+    }
+    return last && last > viewEnd ? last : null
+  })()
 
   return (
     <div style={{ padding: '0 20px 20px' }}>
@@ -545,11 +572,16 @@ export function ScheduleTimeline({
           <button onClick={() => setViewStart(s => addDays(s,  7))} style={navBtnStyle}>次週 →</button>
         </div>
         <span style={{ fontSize: 12, color: '#64748B' }}>
-          {viewStart.slice(5).replace('-', '/')} 〜 {viewEnd.slice(5).replace('-', '/')}
+          {formatRangeLabel(viewStart, viewEnd)}
         </span>
         <span style={{ fontSize: 11, color: '#94A3B8', marginLeft: 4 }}>
           バーをドラッグして移動・両端で長さ変更
         </span>
+        {lastDateBeyondView && (
+          <span style={{ fontSize: 11, color: '#64748B' }}>
+            表示は最大 {TIMELINE_MAX_DAYS} 日です。{lastDateBeyondView.slice(0, 4)}/{lastDateBeyondView.slice(5).replace('-', '/')} までの続きは「次週 →」で表示できます
+          </span>
+        )}
         {dragNotice && (
           <span role="alert" style={{ fontSize: 12, fontWeight: 600, color: '#B45309' }}>⚠ {dragNotice}</span>
         )}
@@ -563,7 +595,11 @@ export function ScheduleTimeline({
       />
 
       {/* 工程表テーブル */}
-      <div ref={containerRef} style={{ overflowX: 'auto', borderRadius: 10, border: '1px solid #E8ECF6' }}>
+      <div
+        ref={containerRef}
+        onScroll={e => extendIfNearRightEdge(e.currentTarget)}
+        style={{ overflowX: 'auto', borderRadius: 10, border: '1px solid #E8ECF6' }}
+      >
         <table style={{
           borderCollapse: 'collapse', tableLayout: 'fixed',
           width: LEFT_WIDTH + totalWidth,
@@ -576,66 +612,7 @@ export function ScheduleTimeline({
             ))}
           </colgroup>
 
-          <thead>
-            {/* 日付ヘッダー行 */}
-            <tr style={{ background: '#F8FAFC' }}>
-              <th style={stickyTh}><span style={{ fontSize: 11, color: '#94A3B8' }}>工程 / 業者</span></th>
-              {dateGroups.map(({ date, colSpan, isNonWorking }) => {
-                const dt      = new Date(date + 'T12:00:00Z')
-                const m       = dt.getUTCMonth() + 1
-                const day     = dt.getUTCDate()
-                const dow     = DOW_JA[dt.getUTCDay()]
-                const isToday = date === today
-                const isWeekend = dt.getUTCDay() === 0 || dt.getUTCDay() === 6
-
-                return (
-                  <th key={date} colSpan={colSpan} style={{
-                    ...dateHeaderStyle,
-                    background: isNonWorking ? '#F3F4F6'
-                      : isToday  ? '#FFF7ED'
-                      : isWeekend ? '#F9FAFB' : '#F8FAFC',
-                    color: isNonWorking ? '#9CA3AF'
-                      : isToday ? '#C2410C'
-                      : isWeekend ? '#94A3B8' : '#374151',
-                    fontWeight: isToday ? 700 : 500,
-                    fontSize: isNonWorking ? 9 : 11,
-                  }}>
-                    {isNonWorking ? (
-                      <span>休</span>
-                    ) : (
-                      <>
-                        {isToday && <div style={{ fontSize: 9, color: '#F59E0B', marginBottom: 1, lineHeight: 1 }}>今日</div>}
-                        <div>{m}/{day}</div>
-                        <div style={{ fontSize: 10, opacity: 0.75 }}>({dow})</div>
-                      </>
-                    )}
-                  </th>
-                )
-              })}
-            </tr>
-
-            {/* AM/PM サブヘッダー行 */}
-            <tr style={{ background: '#F8FAFC' }}>
-              <th style={stickySubTh}></th>
-              {columns.map((col, i) => {
-                if (col.type === 'non-working') {
-                  return <th key={i} style={{ ...ampmStyle, background: '#F3F4F6', width: NON_WORKING_WIDTH }} />
-                }
-                const isToday   = col.date === today
-                const dt        = new Date(col.date + 'T12:00:00Z')
-                const isWeekend = dt.getUTCDay() === 0 || dt.getUTCDay() === 6
-                const bg = isToday ? '#FFFBEB' : isWeekend ? '#F9FAFB' : '#FFF'
-                return (
-                  <th key={i} style={{
-                    ...ampmStyle, background: bg, width: SLOT_WIDTH,
-                    borderLeft: col.period === 'am' ? '1px solid #E8ECF6' : undefined,
-                  }}>
-                    {col.period.toUpperCase()}
-                  </th>
-                )
-              })}
-            </tr>
-          </thead>
+          <TimelineHeader columns={columns} today={today} />
 
           <tbody>
             {items.map(item => {
@@ -661,7 +638,8 @@ export function ScheduleTimeline({
                       chipLabel={statusLabel} chip={status} conflicted={isConflict} offNote={offNote}
                     />
                   </td>
-                  <BarCells
+                  <BarCellsRow
+                    source={item}
                     columns={columns} today={today} effDates={effDates}
                     barInfo={barInfo} isDragging={isDragging} isDraft={false}
                     palette={palette} delayed={item.status === 'delayed'}
@@ -699,7 +677,8 @@ export function ScheduleTimeline({
                       chipLabel="AI案" chip={DRAFT_CHIP} conflicted={isConflict} offNote={offNote}
                     />
                   </td>
-                  <BarCells
+                  <BarCellsRow
+                    source={item}
                     columns={columns} today={today} effDates={effDates}
                     barInfo={barInfo} isDragging={isDragging} isDraft={true}
                     palette={palette} delayed={false}
@@ -1038,6 +1017,110 @@ function BarCells({
     </>
   )
 }
+
+// ── 日付ヘッダー（表示期間・今日が変わらない限り描き直さない。ドラッグ中の描き直しを減らす） ──────
+
+const TimelineHeader = memo(function TimelineHeader({ columns, today }: { columns: TimelineColumn[]; today: string }) {
+  const dateGroups: Array<{ date: string; colSpan: number; isNonWorking: boolean }> = []
+  for (const col of columns) {
+    const last = dateGroups[dateGroups.length - 1]
+    if (last && last.date === col.date) {
+      last.colSpan++
+    } else {
+      dateGroups.push({ date: col.date, colSpan: 1, isNonWorking: col.type === 'non-working' })
+    }
+  }
+  return (
+    <thead>
+      {/* 日付ヘッダー行 */}
+      <tr style={{ background: '#F8FAFC' }}>
+        <th style={stickyTh}><span style={{ fontSize: 11, color: '#94A3B8' }}>工程 / 業者</span></th>
+        {dateGroups.map(({ date, colSpan, isNonWorking }) => {
+          const dt      = new Date(date + 'T12:00:00Z')
+          const m       = dt.getUTCMonth() + 1
+          const day     = dt.getUTCDate()
+          const dow     = DOW_JA[dt.getUTCDay()]
+          const isToday = date === today
+          const isWeekend = dt.getUTCDay() === 0 || dt.getUTCDay() === 6
+
+          return (
+            <th key={date} colSpan={colSpan} style={{
+              ...dateHeaderStyle,
+              background: isNonWorking ? '#F3F4F6'
+                : isToday  ? '#FFF7ED'
+                : isWeekend ? '#F9FAFB' : '#F8FAFC',
+              color: isNonWorking ? '#9CA3AF'
+                : isToday ? '#C2410C'
+                : isWeekend ? '#94A3B8' : '#374151',
+              fontWeight: isToday ? 700 : 500,
+              fontSize: isNonWorking ? 9 : 11,
+            }}>
+              {isNonWorking ? (
+                <span>休</span>
+              ) : (
+                <>
+                  {isToday && <div style={{ fontSize: 9, color: '#F59E0B', marginBottom: 1, lineHeight: 1 }}>今日</div>}
+                  <div>{m}/{day}</div>
+                  <div style={{ fontSize: 10, opacity: 0.75 }}>({dow})</div>
+                </>
+              )}
+            </th>
+          )
+        })}
+      </tr>
+
+      {/* AM/PM サブヘッダー行 */}
+      <tr style={{ background: '#F8FAFC' }}>
+        <th style={stickySubTh}></th>
+        {columns.map((col, i) => {
+          if (col.type === 'non-working') {
+            return <th key={i} style={{ ...ampmStyle, background: '#F3F4F6', width: NON_WORKING_WIDTH }} />
+          }
+          const isToday   = col.date === today
+          const dt        = new Date(col.date + 'T12:00:00Z')
+          const isWeekend = dt.getUTCDay() === 0 || dt.getUTCDay() === 6
+          const bg = isToday ? '#FFFBEB' : isWeekend ? '#F9FAFB' : '#FFF'
+          return (
+            <th key={i} style={{
+              ...ampmStyle, background: bg, width: SLOT_WIDTH,
+              borderLeft: col.period === 'am' ? '1px solid #E8ECF6' : undefined,
+            }}>
+              {col.period.toUpperCase()}
+            </th>
+          )
+        })}
+      </tr>
+    </thead>
+  )
+})
+
+// ── 行のバーの再描画を減らす ──────────────────────────────────
+// 表示期間が長いと 1 行に数百列のセルがある。ドラッグ中はポインターが動くたびに工程表全体が描き直されるため、
+// 中身が変わっていない行（ドラッグしていない工程）は描き直さない。
+// 比較は値で行い、クリック時の onClickFn は工程そのもの（source）の参照で代える：
+// 工程が保存・編集されると ScheduleTab の state で新しいオブジェクトになるので、そのときは必ず描き直す。
+type BarCellsProps = Parameters<typeof BarCells>[0] & { source: object }
+
+function sameBarInfo(a: BarInfo | null, b: BarInfo | null): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return a.firstSlotIdx === b.firstSlotIdx && a.lastSlotIdx === b.lastSlotIdx
+    && a.firstActiveIdx === b.firstActiveIdx && a.lastActiveIdx === b.lastActiveIdx
+    && a.hasLeftClip === b.hasLeftClip && a.hasRightClip === b.hasRightClip && a.totalWidthPx === b.totalWidthPx
+}
+
+const BarCellsRow = memo(function BarCellsRow({ source: _source, ...props }: BarCellsProps) {
+  void _source
+  return <BarCells {...props} />
+}, (a, b) =>
+  a.source === b.source
+  && a.columns === b.columns && a.today === b.today && a.options === b.options
+  && sameDates(a.effDates, b.effDates) && sameDates(a.originalDates, b.originalDates) && sameBarInfo(a.barInfo, b.barInfo)
+  && a.isDragging === b.isDragging && a.isDraft === b.isDraft && a.palette === b.palette && a.delayed === b.delayed
+  && a.label === b.label && a.vendorName === b.vendorName && a.memo === b.memo && a.tooltip === b.tooltip
+  && a.conflicted === b.conflicted && a.itemId === b.itemId
+  && a.didDragRef === b.didDragRef && a.startDragFn === b.startDragFn,
+)
 
 // ── スタイル定数 ─────────────────────────────────────────────
 

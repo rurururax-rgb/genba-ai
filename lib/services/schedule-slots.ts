@@ -827,3 +827,38 @@ export function isValidNonWorkingDragResult(
         && result.start_date === orig.start_date && result.start_period === orig.start_period
   }
 }
+
+// ── 工程表の表示期間 ─────────────────────────────────────────────
+
+/** 最後の工程の終了日の後に表示する予備の日数 */
+export const TIMELINE_TAIL_DAYS = 14
+/**
+ * 1 画面で表示する日数の上限（約 6 か月）。列は 1 日 2 列（休業日は 1 列）で、行 × 列のセルを描くため、
+ * 長い工期やスクロールの繰り返しで DOM が際限なく増えないようにする（30 工程 × 1 年分では約 2 万セルになり、
+ * ドラッグ中の描画が 1 回 100ms を超えた）。続きは「次週 →」で表示期間を送って見る
+ */
+export const TIMELINE_MAX_DAYS = 180
+
+/**
+ * 表示開始日から、登録済みの工程・AI 工程案の最後の日（終了日、無ければ開始日）＋予備日数までを表示するのに必要な日数。
+ * 日付のある工程が無い・最後の日が表示開始日より前なら 0
+ */
+export function getRequiredTimelineDays(
+  viewStart: string,
+  items:     Array<{ start_date?: string | null; end_date?: string | null }>,
+  tailDays:  number = TIMELINE_TAIL_DAYS,
+): number {
+  let last: string | null = null
+  for (const i of items) {
+    const d = i.end_date || i.start_date
+    if (d && (!last || d > last)) last = d
+  }
+  if (!last) return 0
+  const days = dayDiff(last, viewStart) + 1
+  return days > 0 ? days + tailDays : 0
+}
+
+/** 表示日数：現在の日数と必要な日数の大きい方（上限 TIMELINE_MAX_DAYS） */
+export function getTimelineDays(currentDays: number, requiredDays: number): number {
+  return Math.min(TIMELINE_MAX_DAYS, Math.max(currentDays, requiredDays))
+}
