@@ -14,6 +14,9 @@ import {
   type ScheduleCalendarOptions,
 } from '@/lib/services/schedule-slots'
 import {
+  BAR_COLOR_PRESETS, getBarPalette, getCategoryPalette, isValidBarColor,
+} from '@/lib/services/schedule-timeline-style'
+import {
   DragDropContext, Droppable, Draggable,
   type DropResult,
 } from '@hello-pangea/dnd'
@@ -35,13 +38,15 @@ type FormState = {
   status:            ScheduleStatus
   memo:              string
   estimate_group_id: string
+  /** バーの色。'' は工種に合わせた自動の色、'#RRGGBB' は指定色 */
+  bar_color:         string
 }
 
 const EMPTY_FORM: FormState = {
   name: '', category: '', vendor_name: '', assignee: '',
   start_date: '', start_period: 'am',
   end_date:   '', end_period:   'pm',
-  status: 'planned', memo: '', estimate_group_id: '',
+  status: 'planned', memo: '', estimate_group_id: '', bar_color: '',
 }
 
 // ── 定数 ──────────────────────────────────────────────────
@@ -125,18 +130,96 @@ const thStyle: React.CSSProperties = {
 
 // ── フォームモーダル（追加・編集共用）────────────────────────
 
+/**
+ * バーの色の選択（工程の追加・編集モーダル内）。'' は工種に合わせた自動の色。
+ * 既存の工種の配色から選ぶ・カラーピッカーで任意の色を選ぶ・自動の色に戻す。選んだ色はプレビューで確かめる
+ */
+function BarColorField({ value, category, name, onChange }: {
+  value:    string
+  category: string
+  name:     string
+  onChange: (v: string) => void
+}) {
+  const isAuto = !isValidBarColor(value)
+  const palette = getBarPalette(category || null, isAuto ? null : value)
+  const autoAccent = getCategoryPalette(category || null).accent
+  const swatch = (color: string, selected: boolean): React.CSSProperties => ({
+    width: 28, height: 28, borderRadius: 6, background: color, cursor: 'pointer', padding: 0,
+    border: selected ? '2px solid #1e3a5f' : '1px solid #CBD5E1',
+    boxShadow: selected ? '0 0 0 2px #FFF inset' : undefined,
+  })
+  return (
+    <>
+      <label style={labelStyle}>バーの色</label>
+      <div role="group" aria-label="バーの色" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
+        <button
+          type="button" aria-pressed={isAuto} onClick={() => onChange('')}
+          style={{
+            height: 28, padding: '0 10px', borderRadius: 6, fontSize: 12, cursor: 'pointer',
+            display: 'inline-flex', alignItems: 'center', gap: 6, background: '#FFF', color: '#334155',
+            border: isAuto ? '2px solid #1e3a5f' : '1px solid #CBD5E1',
+          }}
+        >
+          <span aria-hidden style={{ width: 12, height: 12, borderRadius: 3, background: autoAccent }} />
+          自動（工種の色）
+        </button>
+        {BAR_COLOR_PRESETS.map(p => (
+          <button
+            key={p.color} type="button" title={p.label} aria-label={`${p.label}の色`}
+            aria-pressed={!isAuto && value.toUpperCase() === p.color}
+            onClick={() => onChange(p.color)}
+            style={swatch(p.color, !isAuto && value.toUpperCase() === p.color)}
+          />
+        ))}
+        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, color: '#334155', cursor: 'pointer' }}>
+          <input
+            type="color" aria-label="任意の色"
+            value={isAuto ? autoAccent.toLowerCase() : value.toLowerCase()}
+            onChange={e => onChange(e.target.value.toUpperCase())}
+            style={{ width: 32, height: 28, padding: 0, border: '1px solid #CBD5E1', borderRadius: 6, cursor: 'pointer', background: '#FFF' }}
+          />
+          任意の色
+        </label>
+        {!isAuto && (
+          <button type="button" onClick={() => onChange('')}
+            style={{ height: 28, padding: '0 8px', fontSize: 12, color: '#1D4ED8', background: 'none', border: 'none', cursor: 'pointer', textDecoration: 'underline' }}>
+            自動の色に戻す
+          </button>
+        )}
+      </div>
+      {/* プレビュー（工程表のバーと同じ配色） */}
+      <div
+        data-testid="bar-color-preview"
+        style={{
+          marginTop: 8, height: 40, borderRadius: 6, display: 'flex', alignItems: 'center', gap: 8, overflow: 'hidden',
+          background: palette.bg, border: `1px solid ${palette.border}`, color: palette.text,
+        }}
+      >
+        <span aria-hidden style={{ width: 7, alignSelf: 'stretch', background: palette.accent }} />
+        <span style={{ fontSize: 12, fontWeight: 700, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{name.trim() || '工程名'}</span>
+        <span style={{ fontSize: 11, opacity: 0.85, whiteSpace: 'nowrap' }}>
+          {isAuto ? `自動（${category || '未分類'}の色）` : `指定の色 ${value.toUpperCase()}`}
+        </span>
+      </div>
+    </>
+  )
+}
+
 function ScheduleFormModal({
   initial,
   estimateGroups,
   title,
   onSave,
   onClose,
+  showBarColor = false,
 }: {
   initial: FormState
   estimateGroups: EstimateGroup[]
   title: string
   onSave: (form: FormState) => Promise<void>
   onClose: () => void
+  /** バーの色の欄を出す（登録済み・手動追加の工程だけ。未採用の AI 工程案には出さない） */
+  showBarColor?: boolean
 }) {
   const [form, setForm] = useState(initial)
   const [saving, setSaving] = useState(false)
@@ -227,6 +310,14 @@ function ScheduleFormModal({
               <option key={k} value={k}>{v}</option>
             ))}
           </select>
+
+          {/* バーの色 */}
+          {showBarColor && (
+            <BarColorField
+              value={form.bar_color} category={form.category} name={form.name}
+              onChange={v => set('bar_color', v)}
+            />
+          )}
 
           {/* 見積グループ */}
           {estimateGroups.length > 0 && (
@@ -681,10 +772,12 @@ export function ScheduleTab({ projectId }: { projectId: string }) {
     estimate_group_id: form.estimate_group_id || null,
   })
 
+  // バーの色は、指定したとき（追加）・変えたとき（編集）だけ送る。省略すれば API は既存の色を保つ
+  // （色の列が未適用の DB でも、色に触れない保存はできる）
   const handleAdd = async (form: FormState) => {
     const res = await fetch('/api/schedule-items', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(toApiBody(form, projectId)),
+      body: JSON.stringify({ ...toApiBody(form, projectId), ...(form.bar_color ? { bar_color: form.bar_color } : {}) }),
     })
     if (!res.ok) {
       const d = await res.json().catch(() => ({}))
@@ -693,10 +786,12 @@ export function ScheduleTab({ projectId }: { projectId: string }) {
     await load()
   }
 
-  const handleEdit = async (form: FormState, itemId: string) => {
-    const res = await fetch(`/api/schedule-items/${itemId}`, {
+  const handleEdit = async (form: FormState, item: ScheduleItem) => {
+    const nextColor = form.bar_color ? form.bar_color.toUpperCase() : null
+    const colorChanged = nextColor !== (item.bar_color ? item.bar_color.toUpperCase() : null)
+    const res = await fetch(`/api/schedule-items/${item.id}`, {
       method: 'PATCH', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(toApiBody(form)),
+      body: JSON.stringify({ ...toApiBody(form), ...(colorChanged ? { bar_color: nextColor } : {}) }),
     })
     if (!res.ok) {
       const d = await res.json().catch(() => ({}))
@@ -1111,6 +1206,7 @@ export function ScheduleTab({ projectId }: { projectId: string }) {
                 status:            'planned',
                 memo:              item.memo               ?? '',
                 estimate_group_id: item.estimate_group_id  ?? '',
+                bar_color:         '',
               },
             })
           }}
@@ -1187,14 +1283,16 @@ export function ScheduleTab({ projectId }: { projectId: string }) {
                   status:            modal.item.status,
                   memo:              modal.item.memo           ?? '',
                   estimate_group_id: modal.item.estimate_group_id ?? '',
+                  bar_color:         modal.item.bar_color      ?? '',
                 }
               : EMPTY_FORM
           }
+          showBarColor
           onSave={async form => {
             if (modal.mode === 'add') {
               await handleAdd(form)
             } else if (modal.item) {
-              await handleEdit(form, modal.item.id)
+              await handleEdit(form, modal.item)
             }
           }}
           onClose={closeModal}

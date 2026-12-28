@@ -155,3 +155,95 @@ export function buildBarTooltip(parts: {
   if (parts.memo?.trim()) lines.push(`メモ: ${parts.memo.trim()}`)
   return lines.join('\n')
 }
+
+// ── 利用者が指定するバーの色（schedule_items.bar_color） ───────────────
+// NULL = 工種に合わせた自動の色。'#RRGGBB' = 指定した色。
+// 表示の優先順位: 1. 有効な指定色 → 2. 工種の色 → 3. 未分類の既定色。
+// 遅延の赤枠・休業日の斜線と橙・重複の ⚠・AI 工程案の点線は、指定色より優先して重ねる（ScheduleTimeline 側）。
+
+/** 保存できるバーの色の形式（DB の CHECK 制約と同じ） */
+export const BAR_COLOR_RE = /^#[0-9A-Fa-f]{6}$/
+
+/** 有効な指定色か */
+export function isValidBarColor(v: unknown): v is string {
+  return typeof v === 'string' && BAR_COLOR_RE.test(v)
+}
+
+/**
+ * API に送られた bar_color を確かめる。
+ * - 省略（undefined）… 変更しない
+ * - null … 自動の色に戻す
+ * - '#RRGGBB'（大文字・小文字どちらも可）… 大文字にそろえて保存する
+ * それ以外（'#FFF'・'red'・数値など）は不正
+ */
+export function parseBarColorInput(v: unknown): { ok: true; value: string | null | undefined } | { ok: false } {
+  if (v === undefined) return { ok: true, value: undefined }
+  if (v === null) return { ok: true, value: null }
+  if (isValidBarColor(v)) return { ok: true, value: v.toUpperCase() }
+  return { ok: false }
+}
+
+/** 選択肢の色（工種の色と既定色。既存の配色をそのまま使う） */
+export const BAR_COLOR_PRESETS: Array<{ label: string; color: string }> = [
+  ...Object.entries(CATEGORY_PALETTES).map(([label, p]) => ({ label, color: p.accent.toUpperCase() })),
+  { label: 'グレー', color: DEFAULT_PALETTE.accent.toUpperCase() },
+]
+
+function hexToRgb(hex: string): [number, number, number] {
+  const n = parseInt(hex.slice(1), 16)
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255]
+}
+function rgbToHex([r, g, b]: [number, number, number]): string {
+  return '#' + [r, g, b].map(x => Math.round(Math.min(255, Math.max(0, x))).toString(16).padStart(2, '0')).join('').toUpperCase()
+}
+/** a と b を混ぜる（t = b の割合） */
+function mix(a: string, b: string, t: number): string {
+  const x = hexToRgb(a), y = hexToRgb(b)
+  return rgbToHex([x[0] + (y[0] - x[0]) * t, x[1] + (y[1] - x[1]) * t, x[2] + (y[2] - x[2]) * t])
+}
+/** WCAG の相対輝度 */
+export function relativeLuminance(hex: string): number {
+  const [r, g, b] = hexToRgb(hex).map(v => {
+    const c = v / 255
+    return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4
+  })
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+/** WCAG のコントラスト比（1〜21） */
+export function contrastRatio(a: string, b: string): number {
+  const la = relativeLuminance(a), lb = relativeLuminance(b)
+  return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05)
+}
+
+/** バーの文字に必要なコントラスト比（WCAG AA の通常の文字） */
+export const BAR_TEXT_MIN_CONTRAST = 4.5
+
+const paletteCache = new Map<string, BarPalette>()
+
+/**
+ * 指定色からバーの配色を作る。工種の配色と同じく、背景は淡く・文字は濃くして読みやすくする。
+ * - accent（左の帯・色見本）… 指定色そのもの（白に近い色は見えるように少し暗くする）
+ * - bg … 指定色を白で薄めた色
+ * - border … 指定色を少し薄めた色（白に近い色は少し暗くする）
+ * - text … 指定色を黒に寄せ、背景とのコントラスト比が 4.5 以上になる色
+ * 同じ色には同じオブジェクトを返す（工程表の行の描き直しを減らす memo の比較が参照で効くように）
+ */
+export function paletteFromColor(hex: string): BarPalette {
+  const key = hex.toUpperCase()
+  const cached = paletteCache.get(key)
+  if (cached) return cached
+  const light = relativeLuminance(key) > 0.7
+  const bg = mix(key, '#FFFFFF', 0.82)
+  const border = light ? mix(key, '#000000', 0.25) : mix(key, '#FFFFFF', 0.35)
+  const accent = light ? mix(key, '#000000', 0.3) : key
+  let text = mix(key, '#000000', 0.45)
+  for (let t = 0.5; contrastRatio(text, bg) < BAR_TEXT_MIN_CONTRAST && t <= 1; t += 0.05) text = mix(key, '#000000', t)
+  const palette = { bg, border, text, accent }
+  paletteCache.set(key, palette)
+  return palette
+}
+
+/** 工程のバーの配色（有効な指定色 → 工種の色 → 未分類の既定色） */
+export function getBarPalette(category: string | null | undefined, barColor: string | null | undefined): BarPalette {
+  return isValidBarColor(barColor) ? paletteFromColor(barColor) : getCategoryPalette(category)
+}

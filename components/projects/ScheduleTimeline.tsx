@@ -20,7 +20,7 @@ import {
   SLOT_WIDTH, NON_WORKING_WIDTH,
 } from '@/lib/services/schedule-slots'
 import {
-  getCategoryPalette, normalizeCategory, withAlpha, planBarLabel, buildBarTooltip,
+  getCategoryPalette, getBarPalette, isValidBarColor, normalizeCategory, withAlpha, planBarLabel, buildBarTooltip,
   DEFAULT_PALETTE, DELAYED_COLOR, BAR_LABEL_PADDING_LEFT,
   type BarPalette,
 } from '@/lib/services/schedule-timeline-style'
@@ -589,7 +589,9 @@ export function ScheduleTimeline({
 
       {/* 凡例（表示中の工程にある工種だけ） */}
       <CategoryLegend
-        categories={[...items.map(i => i.category), ...(draftItems ?? []).map(d => d.category)]}
+        // 色を指定した工程は工種の色を使わないので、凡例の工種には数えない
+        categories={[...items.filter(i => !isValidBarColor(i.bar_color)).map(i => i.category), ...(draftItems ?? []).map(d => d.category)]}
+        hasCustomColor={items.some(i => isValidBarColor(i.bar_color))}
         hasDraft={hasDraft}
         hasDelayed={items.some(i => i.status === 'delayed')}
       />
@@ -619,7 +621,8 @@ export function ScheduleTimeline({
               const origDates  = makeDates(item)
               const effDates   = getEffectiveDates(origDates, item.id, dragState, options)
               const barInfo    = getBarInfo(effDates, columns)
-              const palette    = getCategoryPalette(item.category)
+              // 有効な指定色 → 工種の色 → 未分類の既定色（遅延・休業日・重複・AI 案の表示はこの上に重ねる）
+              const palette    = getBarPalette(item.category, item.bar_color)
               const status     = STATUS_CHIP[item.status] ?? STATUS_CHIP.planned
               const statusLabel = STATUS_LABELS[item.status] ?? item.status
               const isConflict = liveConflictIds.has(item.id)
@@ -722,10 +725,11 @@ export function ScheduleTimeline({
 
 // ── 凡例 ───────────────────────────────────────────────────
 
-function CategoryLegend({ categories, hasDraft, hasDelayed }: {
-  categories: Array<string | null | undefined>
-  hasDraft:   boolean
-  hasDelayed: boolean
+function CategoryLegend({ categories, hasDraft, hasDelayed, hasCustomColor = false }: {
+  categories:      Array<string | null | undefined>
+  hasDraft:        boolean
+  hasDelayed:      boolean
+  hasCustomColor?: boolean
 }) {
   const known = new Set<string>()
   let hasOther = false
@@ -736,7 +740,7 @@ function CategoryLegend({ categories, hasDraft, hasDelayed }: {
   }
   const entries: Array<{ label: string; palette: BarPalette }> = [...known].map(k => ({ label: k, palette: getCategoryPalette(k) }))
   if (hasOther) entries.push({ label: '未分類・その他', palette: DEFAULT_PALETTE })
-  if (entries.length === 0 && !hasDraft && !hasDelayed) return null
+  if (entries.length === 0 && !hasDraft && !hasDelayed && !hasCustomColor) return null
 
   return (
     <div aria-label="工種の色分け" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '4px 12px', margin: '0 0 10px', fontSize: 11, color: '#475569' }}>
@@ -757,6 +761,9 @@ function CategoryLegend({ categories, hasDraft, hasDelayed }: {
           <span style={{ width: 14, height: 10, borderRadius: 3, border: `2px solid ${DELAYED_COLOR}` }} />
           赤枠＝遅延
         </span>
+      )}
+      {hasCustomColor && (
+        <span style={{ color: '#64748B' }}>色を指定した工程は指定の色で表示（工種の色とは別）</span>
       )}
     </div>
   )

@@ -42,7 +42,7 @@ describe('getRequiredTimelineDays / getTimelineDays', () => {
 const base: Omit<ScheduleItem, 'id' | 'name'> = {
   project_id: 'p1', company_id: 'c1', category: '大工', vendor_name: '架空工務店', assignee: null,
   start_date: null, end_date: null, start_period: 'am', end_period: 'pm', status: 'planned',
-  memo: null, sort_order: 0, source: 'manual', estimate_group_id: null, created_at: '', updated_at: '',
+  memo: null, sort_order: 0, source: 'manual', estimate_group_id: null, bar_color: null, created_at: '', updated_at: '',
 }
 const mk = (id: string, name: string, over: Partial<ScheduleItem>): ScheduleItem => ({ ...base, id, name, ...over })
 const draft = (start: string, end: string): AIScheduleDraftItem => ({
