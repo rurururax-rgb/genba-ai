@@ -141,6 +141,8 @@ export function buildBarTooltip(parts: {
   end?: string | null
   memo?: string | null
   conflicted?: boolean
+  /** 休業日にかかる工程の説明（例: 休業日のみ） */
+  note?: string | null
 }): string {
   const lines: string[] = []
   lines.push(`${parts.isDraft ? '[AI案] ' : ''}${parts.name}`)
@@ -149,6 +151,7 @@ export function buildBarTooltip(parts: {
   if (parts.statusLabel) lines.push(`状態: ${parts.statusLabel}`)
   if (parts.start && parts.end) lines.push(`期間: ${parts.start} 〜 ${parts.end}`)
   if (parts.conflicted) lines.push('⚠ 同じ業者の工程と日程が重なっています')
+  if (parts.note) lines.push(`休業日: ${parts.note}（バーをドラッグして稼働日へ移動できます）`)
   if (parts.memo?.trim()) lines.push(`メモ: ${parts.memo.trim()}`)
   return lines.join('\n')
 }
