@@ -20,7 +20,7 @@ const LEFT_WIDTH = 188  // ScheduleTimeline の左列の幅（座標計算の基
 const base: Omit<ScheduleItem, 'id' | 'name'> = {
   project_id: 'p1', company_id: 'c1', category: null, vendor_name: null, assignee: null,
   start_date: null, end_date: null, start_period: 'am', end_period: 'pm', status: 'planned',
-  memo: null, sort_order: 0, source: 'manual', estimate_group_id: null, created_at: '', updated_at: '',
+  memo: null, sort_order: 0, source: 'manual', estimate_group_id: null, bar_color: null, created_at: '', updated_at: '',
 }
 const mk = (id: string, name: string, over: Partial<ScheduleItem>): ScheduleItem => ({ ...base, id, name, ...over })
 

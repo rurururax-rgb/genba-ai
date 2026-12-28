@@ -33,8 +33,29 @@ export type ScheduleItem = {
   sort_order:        number
   source:            string
   estimate_group_id: string | null
+  /** バーの色。null は工種に合わせた自動の色、'#RRGGBB' は指定した色（migration 20261228000001） */
+  bar_color:         string | null
   created_at:        string
   updated_at:        string
+}
+
+// ── 取得する列 ───────────────────────────────────────────────────────
+
+const BASE_COLS = 'id, project_id, company_id, name, category, vendor_name, assignee, start_date, end_date, start_period, end_period, status, memo, sort_order, source, estimate_group_id, created_at, updated_at'
+const SCHEDULE_COLS = `${BASE_COLS}, bar_color`
+
+/**
+ * bar_color 列が無い（migration 20261228000001 が未適用の）DB のエラーか。
+ * 列が無い DB でも工程の取得・色を変えない作成・更新ができるように、列なしで読み直すのに使う
+ */
+export function isMissingBarColorColumn(error: { code?: string | null; message?: string } | null | undefined): boolean {
+  if (!error) return false
+  return (error.code === '42703' || error.code === 'PGRST204') && /bar_color/.test(error.message ?? '')
+}
+
+/** bar_color 列が無い DB から読んだ行に bar_color: null を補う */
+function withNullBarColor<T extends object>(row: T): T & { bar_color: null } {
+  return { ...row, bar_color: null }
 }
 
 export type ScheduleConflict = {
@@ -53,15 +74,22 @@ export async function getProjectSchedule(
   supabase: SupabaseClient,
   projectId: string,
 ): Promise<ScheduleItem[]> {
-  const { data, error } = await supabase
+  const query = (cols: string) => supabase
     .from('schedule_items')
-    .select('id, project_id, company_id, name, category, vendor_name, assignee, start_date, end_date, start_period, end_period, status, memo, sort_order, source, estimate_group_id, created_at, updated_at')
+    .select(cols)
     .eq('project_id', projectId)
     .is('deleted_at', null)
     .order('sort_order', { ascending: true })
 
+  const { data, error } = await query(SCHEDULE_COLS)
+  if (isMissingBarColorColumn(error)) {
+    // migration 未適用の DB：色の列なしで読み、すべて自動の色として返す
+    const fallback = await query(BASE_COLS)
+    if (fallback.error) throw new Error(`getProjectSchedule: ${fallback.error.message}`)
+    return ((fallback.data ?? []) as unknown as Omit<ScheduleItem, 'bar_color'>[]).map(withNullBarColor) as ScheduleItem[]
+  }
   if (error) throw new Error(`getProjectSchedule: ${error.message}`)
-  return (data ?? []) as ScheduleItem[]
+  return (data ?? []) as unknown as ScheduleItem[]
 }
 
 // ── 作成 ─────────────────────────────────────────────────────────────
@@ -78,6 +106,8 @@ export type CreateScheduleItemInput = {
   status?:           ScheduleStatus
   memo?:             string | null
   estimate_group_id?: string | null
+  /** 省略・null は自動の色（作成時は null と同じ）。'#RRGGBB' は指定色 */
+  bar_color?:        string | null
   sort_order?:       number
 }
 
@@ -100,9 +130,7 @@ export async function createScheduleItem(
     sortOrder = ((maxRow?.[0]?.sort_order as number | undefined) ?? -1) + 1
   }
 
-  const { data, error } = await supabase
-    .from('schedule_items')
-    .insert({
+  const row: Record<string, unknown> = {
       project_id:        projectId,
       company_id:        companyId,
       name:              input.name.trim(),
@@ -118,12 +146,18 @@ export async function createScheduleItem(
       estimate_group_id: input.estimate_group_id ?? null,
       sort_order:        sortOrder,
       source:            'manual',
-    })
-    .select('id, project_id, company_id, name, category, vendor_name, assignee, start_date, end_date, start_period, end_period, status, memo, sort_order, source, estimate_group_id, created_at, updated_at')
-    .single()
+  }
+  // 色を指定したときだけ列を書く（列の無い DB でも、色を指定しない作成はできるように）
+  if (input.bar_color != null) row.bar_color = input.bar_color
 
+  const insert = (cols: string) => supabase.from('schedule_items').insert(row).select(cols).single()
+  let { data, error } = await insert(SCHEDULE_COLS)
+  if (isMissingBarColorColumn(error) && input.bar_color == null) {
+    ({ data, error } = await insert(BASE_COLS))
+    if (!error) data = withNullBarColor(data as object) as unknown as typeof data
+  }
   if (error) throw new Error(`createScheduleItem: ${error.message}`)
-  return data as ScheduleItem
+  return data as unknown as ScheduleItem
 }
 
 // ── 更新 ─────────────────────────────────────────────────────────────
@@ -148,17 +182,24 @@ export async function updateScheduleItem(
   if (input.status            !== undefined) patch.status            = input.status
   if (input.memo              !== undefined) patch.memo              = input.memo
   if (input.estimate_group_id !== undefined) patch.estimate_group_id = input.estimate_group_id
+  // 省略は変更なし（既存の色を保つ）。null だけが自動の色に戻す
+  if (input.bar_color         !== undefined) patch.bar_color         = input.bar_color
 
-  const { data, error } = await supabase
+  const update = (cols: string) => supabase
     .from('schedule_items')
     .update(patch)
     .eq('id', itemId)
     .is('deleted_at', null)
-    .select('id, project_id, company_id, name, category, vendor_name, assignee, start_date, end_date, start_period, end_period, status, memo, sort_order, source, estimate_group_id, created_at, updated_at')
+    .select(cols)
     .single()
 
+  let { data, error } = await update(SCHEDULE_COLS)
+  if (isMissingBarColorColumn(error) && input.bar_color === undefined) {
+    ({ data, error } = await update(BASE_COLS))
+    if (!error) data = withNullBarColor(data as object) as unknown as typeof data
+  }
   if (error) throw new Error(`updateScheduleItem: ${error.message}`)
-  return data as ScheduleItem
+  return data as unknown as ScheduleItem
 }
 
 // ── 削除 ─────────────────────────────────────────────────────────────

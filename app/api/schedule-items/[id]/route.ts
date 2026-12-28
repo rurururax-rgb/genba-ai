@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { getServerClient } from '@/lib/supabase/server'
 import { updateScheduleItem, deleteScheduleItem } from '@/lib/services/schedule'
+import { parseBarColorInput } from '@/lib/services/schedule-timeline-style'
 import { checkOptionalGroup, isActiveProject } from '@/lib/estimate/ownership'
 
 type Params = { params: Promise<{ id: string }> }
@@ -45,7 +46,12 @@ export async function PATCH(request: NextRequest, { params }: Params) {
     status?:            string
     memo?:              string | null
     estimate_group_id?: string | null
+    bar_color?:        unknown
   }
+
+  // バーの色：省略は変更なし（既存の色を保つ）・null は自動の色に戻す・'#RRGGBB' は指定色。それ以外は 400
+  const barColor = parseBarColorInput(body.bar_color)
+  if (!barColor.ok) return NextResponse.json({ error: 'バーの色は #RRGGBB の形式で指定してください' }, { status: 400 })
 
   // 工種の変更先は、この工程と同じ会社・同じ案件の有効な工種だけ（null は紐付け解除・省略は変更なし）
   const group = await checkOptionalGroup(supabase, body.estimate_group_id, existing.project_id, membership.company_id)
@@ -65,6 +71,7 @@ export async function PATCH(request: NextRequest, { params }: Params) {
       status:            body.status as 'planned' | 'confirmed' | 'in_progress' | 'done' | 'delayed' | undefined,
       memo:              body.memo,
       estimate_group_id: body.estimate_group_id,
+      bar_color:         barColor.value,
     })
     return NextResponse.json(item)
   } catch (err) {

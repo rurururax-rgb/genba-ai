@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { getServerClient } from '@/lib/supabase/server'
 import { getProjectSchedule, createScheduleItem } from '@/lib/services/schedule'
+import { parseBarColorInput } from '@/lib/services/schedule-timeline-style'
 import { checkOptionalGroup } from '@/lib/estimate/ownership'
 
 // GET /api/schedule-items?project_id=xxx
@@ -48,11 +49,16 @@ export async function POST(request: NextRequest) {
     status?:           string
     memo?:             string | null
     estimate_group_id?: string | null
+    bar_color?:        unknown
   }
 
   if (!body.project_id || !body.name?.trim()) {
     return NextResponse.json({ error: 'project_id and name are required' }, { status: 400 })
   }
+
+  // バーの色：省略・null は自動の色、'#RRGGBB' は指定色。それ以外は 400（DB にも同じ形式の CHECK 制約がある）
+  const barColor = parseBarColorInput(body.bar_color)
+  if (!barColor.ok) return NextResponse.json({ error: 'バーの色は #RRGGBB の形式で指定してください' }, { status: 400 })
 
   // 所属会社の取得（company_id はサーバー側で解決。クライアント入力を信用しない）
   const { data: membership } = await supabase
@@ -91,6 +97,7 @@ export async function POST(request: NextRequest) {
       status:            (body.status ?? 'planned') as 'planned' | 'confirmed' | 'in_progress' | 'done' | 'delayed',
       memo:              body.memo,
       estimate_group_id: body.estimate_group_id,
+      bar_color:         barColor.value ?? null,
     })
     return NextResponse.json(item, { status: 201 })
   } catch (err) {
